@@ -6,9 +6,9 @@ use crate::{
     Priority, SendQueue,
 };
 use fluxrtc_proto::{
-    CodecKind, DownlinkKey, EgressSink, ForwardEdge, IngressPacketRef, NetworkGrade, PacketRewrite,
-    PeerKey, PeerNetworkSnapshot, RtpHeaderMeta, ScopeEpoch, SendOutcome, TransportKind,
-    VoiceScope,
+    CodecKind, DownlinkKey, EgressSink, ForwardEdge, IngressPacketRef, KeyframeDemand,
+    NetworkGrade, PacketRewrite, PeerKey, PeerNetworkSnapshot, RtpHeaderMeta, ScopeEpoch,
+    SendOutcome, TransportKind, VoiceScope,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -22,7 +22,7 @@ use str0m::{
     change::{SdpAnswer, SdpOffer, SdpPendingOffer},
     format::Codec,
     ice::{StunMessage, TransId},
-    media::{Direction, ExtensionValues, MediaKind, Mid, Rid},
+    media::{Direction, ExtensionValues, KeyframeRequestKind, MediaKind, Mid, Rid},
     net::{Protocol, Receive, TcpType},
     rtp::{Extension, RtpPacket, RtpWrite, Ssrc},
     Candidate, Event, Input, Output, Rtc,
@@ -290,6 +290,25 @@ impl Peer {
             .bwe()
             .set_bitrate(Bitrate::bps(minimum), Bitrate::bps(desired));
         self.drain(Instant::now(), None).map(|_| ())
+    }
+    /// Ask a publisher for a keyframe. Returns false if this encoding has
+    /// no receive stream yet. The caller drives the usual transmit loop.
+    pub fn request_keyframe(
+        &mut self,
+        mid: Mid,
+        rid: Option<Rid>,
+        kind: KeyframeDemand,
+    ) -> io::Result<bool> {
+        let mut api = self.rtc.direct_api();
+        let Some(stream) = api.stream_rx_by_mid(mid, rid) else {
+            return Ok(false);
+        };
+        stream.request_keyframe(match kind {
+            KeyframeDemand::Pli => KeyframeRequestKind::Pli,
+            KeyframeDemand::Fir => KeyframeRequestKind::Fir,
+        });
+        self.drain(Instant::now(), None)?;
+        Ok(true)
     }
     pub fn connected(&self) -> bool {
         self.rtc.is_connected()

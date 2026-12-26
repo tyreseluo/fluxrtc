@@ -983,7 +983,28 @@ fn assert_candidates(answer: &str, mux: &Mux) {
     }
 }
 
-async fn multi_srtp(cfg: MuxConfig, ip: std::net::IpAddr, proto: Protocol) {
+#[tokio::test]
+async fn same_burst_nomination_and_client_hello() {
+    for proto in [Protocol::Udp, Protocol::Tcp] {
+        let elapsed = multi_srtp(multi_config(false), address(0).ip(), proto, false).await;
+        assert!(elapsed < Duration::from_millis(25), "{proto:?} {elapsed:?}");
+    }
+}
+
+#[tokio::test]
+async fn active_role_first_flight_survives_async_nomination() {
+    for proto in [Protocol::Udp, Protocol::Tcp] {
+        let elapsed = multi_srtp(multi_config(false), address(0).ip(), proto, true).await;
+        assert!(elapsed < Duration::from_millis(25), "{proto:?} {elapsed:?}");
+    }
+}
+
+async fn multi_srtp(
+    cfg: MuxConfig,
+    ip: std::net::IpAddr,
+    proto: Protocol,
+    server_active: bool,
+) -> Duration {
     let room = RoomKey::new(1, 1);
     let key = PeerKey::new(2, 1);
     let mux = Mux::bind_config_with(cfg.clone(), |index| {
@@ -1046,6 +1067,11 @@ async fn multi_srtp(cfg: MuxConfig, ip: std::net::IpAddr, proto: Protocol) {
     let (mid, offer) = client
         .offer(Kind::Audio, Direction::SendRecv, "mic".into())
         .unwrap();
+    let offer = if server_active {
+        offer.replace("a=setup:actpass", "a=setup:passive")
+    } else {
+        offer
+    };
     let answer = mux
         .call(room, move |s| {
             s.join(room, key, false)?;
@@ -1067,22 +1093,41 @@ async fn multi_srtp(cfg: MuxConfig, ip: std::net::IpAddr, proto: Protocol) {
     answer.push_str("\r\n");
     client.accept(&answer).unwrap();
     let (up, rewrite, _) = edge(&mut client, mid);
+    let mut nomination = None;
+    let mut first_response = None;
+    let mut completed = None;
     let mut sent = false;
     let mut buf = vec![0; 65536];
     let exchange = async {
         loop {
             if client.connected() && !sent {
+                completed = Some(Instant::now());
                 sent = true;
                 assert_eq!(forward(&mut client, &up, rewrite, 7), SendOutcome::Queued);
             }
+            let mut nominated_this_burst = false;
             while let Some(tx) = client.transmit(Instant::now()) {
                 assert_eq!((tx.proto, tx.destination), (proto, remote));
+                let t = Instant::now();
+                if tx.contents[0] == 0 && StunMessage::parse(&tx.contents).unwrap().use_candidate()
+                {
+                    nomination.get_or_insert(t);
+                    nominated_this_burst = true;
+                }
+                if tx.contents.first() == Some(&22) && first_response.is_none() {
+                    // No intervening read or timer between USE-CANDIDATE and ClientHello.
+                    assert!(!server_active && nominated_this_burst);
+                }
                 link.send(&tx.contents).await;
             }
             tokio::select! {
                 result = link.readable() => {
                     result.unwrap();
                     let n = link.receive(&mut buf).await;
+                    if buf[0] == 22 && first_response.is_none() {
+                        assert_eq!(&buf[5..11], &[0; 6], "first DTLS record was lost");
+                        first_response = Some(Instant::now());
+                    }
                     client.receive(Instant::now(), proto, remote, local, &buf[..n]).unwrap();
                 }
                 _ = tokio::time::sleep_until(client.deadline().into()) => {
@@ -1101,23 +1146,28 @@ async fn multi_srtp(cfg: MuxConfig, ip: std::net::IpAddr, proto: Protocol) {
     tokio::time::timeout(Duration::from_secs(5), exchange)
         .await
         .unwrap();
+    let start = nomination.unwrap();
+    let first = first_response.unwrap() - start;
+    let connected = completed.unwrap() - start;
+    eprintln!("{proto:?} server_active={server_active} nomination to first DTLS {first:?}, to client connected {connected:?}");
+    connected
 }
 
 #[tokio::test]
 async fn cloud_nat_sdp_and_bidirectional_srtp_udp() {
-    multi_srtp(multi_config(false), address(0).ip(), Protocol::Udp).await;
+    multi_srtp(multi_config(false), address(0).ip(), Protocol::Udp, false).await;
 }
 
 #[tokio::test]
 async fn cloud_nat_sdp_and_bidirectional_srtp_ice_tcp() {
-    multi_srtp(multi_config(false), address(0).ip(), Protocol::Tcp).await;
+    multi_srtp(multi_config(false), address(0).ip(), Protocol::Tcp, false).await;
 }
 
 #[tokio::test]
 async fn mixed_family_bidirectional_srtp_on_both_protocols() {
     for ip in [address(0).ip(), "::1".parse().unwrap()] {
         for proto in [Protocol::Udp, Protocol::Tcp] {
-            multi_srtp(multi_config(true), ip, proto).await;
+            multi_srtp(multi_config(true), ip, proto, false).await;
         }
     }
 }
@@ -1128,6 +1178,42 @@ async fn public_only_candidate_through_simulated_dnat() {
     cfg.advertised_ips.truncate(1);
     let public = cfg.advertised_ips[0];
     for proto in [Protocol::Udp, Protocol::Tcp] {
-        multi_srtp(cfg.clone(), public, proto).await;
+        multi_srtp(cfg.clone(), public, proto, false).await;
+    }
+}
+
+#[test]
+fn upstream_keyframe_requests_reach_the_publisher_over_srtcp() {
+    use str0m::media::KeyframeRequestKind;
+    let (mut publisher, mut subscriber, _) = connected_pair(false);
+    let (mid, offer) = publisher
+        .offer(Kind::Video, Direction::SendOnly, "cam".into())
+        .unwrap();
+    assert!(!subscriber
+        .request_keyframe(mid, None, KeyframeDemand::Pli)
+        .unwrap());
+    publisher
+        .accept(&subscriber.answer(&offer).unwrap())
+        .unwrap();
+    let (edge, rewrite, _) = codec_edge(&mut publisher, mid, CodecKind::H264);
+    send_video(&mut publisher, &edge, rewrite, 1);
+    transfer(&mut publisher, &mut subscriber, None);
+    for (kind, expected) in [
+        (KeyframeDemand::Pli, KeyframeRequestKind::Pli),
+        (KeyframeDemand::Fir, KeyframeRequestKind::Fir),
+    ] {
+        assert!(subscriber.request_keyframe(mid, None, kind).unwrap());
+        let until = Instant::now() + Duration::from_millis(250);
+        'drive: loop {
+            transfer(&mut subscriber, &mut publisher, None);
+            while let Some(PeerEvent::Rtc(event)) = publisher.event() {
+                if let str0m::Event::KeyframeRequest(req) = *event {
+                    assert_eq!((req.mid, req.rid, req.kind), (mid, None, expected));
+                    break 'drive;
+                }
+            }
+            assert!(Instant::now() < until, "missing {kind:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

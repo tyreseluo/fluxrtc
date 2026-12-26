@@ -191,6 +191,7 @@ enum Route {
     Forget(Owner),
     Verified(Owner, Tuple, bool, Instant, Option<Writer>),
     Selected(Owner, Tuple, Instant),
+    Rejected(Owner, Tuple, Instant),
 }
 #[derive(Default)]
 struct Routes {
@@ -207,7 +208,7 @@ impl Routes {
     }
     fn apply(&mut self, cmd: Route) {
         match cmd {
-            Route::Inspect(..) => unreachable!("handled by dispatcher"),
+            Route::Rejected(..) | Route::Inspect(..) => unreachable!("handled by dispatcher"),
             Route::Register(owner, frag, shared) => {
                 self.apply(Route::Forget(owner));
                 self.ice.insert(frag.clone(), owner);
@@ -305,27 +306,169 @@ struct Datagram {
     bytes: PacketLease,
     writer: Option<Writer>,
 }
+const HANDSHAKE_TTL: Duration = Duration::from_secs(2);
+const MAX_HANDSHAKES: usize = 256;
+const FLIGHT_PACKETS: usize = 4;
+const FLIGHT_BYTES: usize = 16 * 1024;
+
+fn dtls(bytes: &[u8]) -> bool {
+    matches!(bytes.first(), Some(20..=25))
+}
+fn same_writer(a: Option<&Writer>, b: Option<&Writer>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same_channel(b) && !a.is_closed(),
+        _ => false,
+    }
+}
+
+// Keep unauthenticated bytes outside the shard arena. Even a full provisional
+// table cannot pin all the audio or jumbo slots needed for authenticated I/O.
+struct Handshake {
+    owner: Owner,
+    since: Instant,
+    writer: Option<Writer>,
+    records: Vec<(Instant, Option<IpAddr>, Vec<u8>)>,
+    bytes: usize,
+}
+
+enum Incoming {
+    Packet(Datagram),
+    // FIFO with the triggering check and any released records. Does not
+    // compete with the (potentially backlogged) application command queue.
+    Installed(PeerKey),
+}
+
 struct Inlet {
     arena: PacketArena,
-    queue: spsc::Producer<Datagram>,
+    queue: spsc::Producer<Incoming>,
     wake: Arc<Notify>,
+}
+impl Inlet {
+    fn deliver(
+        &mut self,
+        peer: PeerKey,
+        source: Tuple,
+        bytes: &[u8],
+        tcp: Option<(IpAddr, Writer)>,
+        at: Instant,
+        check: Option<Check>,
+    ) -> bool {
+        let Ok(bytes) = self.arena.store(bytes) else {
+            return false;
+        };
+        let (local, writer) = tcp.unzip();
+        if self
+            .queue
+            .try_push(Incoming::Packet(Datagram {
+                peer,
+                source,
+                local,
+                check,
+                at,
+                bytes,
+                writer,
+            }))
+            .is_err()
+        {
+            return false;
+        }
+        self.wake.notify_one();
+        true
+    }
 }
 struct Dispatcher {
     routes: Routes,
     inlets: Vec<Inlet>,
+    pending: HashMap<Tuple, Handshake>,
 }
 impl Dispatcher {
+    fn routed(&self, addr: Tuple, at: Instant, writer: Option<&Writer>) -> Option<Owner> {
+        let owner = self.routes.lookup(addr, at)?;
+        if addr.0 == Protocol::Tcp {
+            let paths = self.routes.owners.get(&owner)?.1.load();
+            if writer.is_none() || !same_writer(paths.writers.get(&addr.1), writer) {
+                return None;
+            }
+        }
+        Some(owner)
+    }
+
     fn apply(&mut self, c: Route) {
         match c {
             Route::Inspect(index, reply) => {
                 let _ = reply.send(self.inlets[index].arena.stats());
+            }
+            Route::Rejected(owner, addr, at) => {
+                if self
+                    .pending
+                    .get(&addr)
+                    .is_some_and(|p| p.owner == owner && p.since <= at)
+                {
+                    self.pending.remove(&addr);
+                }
+            }
+            Route::Forget(owner) | Route::Register(owner, ..) => {
+                self.pending.retain(|_, p| p.owner != owner);
+                self.routes.apply(c);
+            }
+            Route::Verified(owner, addr, nom, at, ref writer) => {
+                let writer = writer.clone();
+                self.routes.apply(c);
+                // A successful non-nominating check is not permission to send.
+                // Keep early DTLS until the following USE-CANDIDATE arrives.
+                if !nom {
+                    return;
+                }
+                let now = Instant::now();
+                // An older connection's result cannot claim or erase a new
+                // connection's slot, even if the OS reused its remote port.
+                let pending = match self.pending.entry(addr) {
+                    std::collections::hash_map::Entry::Occupied(e) if e.get().since <= at => {
+                        Some(e.remove())
+                    }
+                    _ => None,
+                };
+                if self.routed(addr, now, writer.as_ref()) != Some(owner) {
+                    return;
+                }
+                let inlet = &mut self.inlets[owner.shard];
+                // Wake active-role senders even if the unauthenticated stash
+                // was full. The authoritative consent is already published.
+                if inlet
+                    .queue
+                    .try_push(Incoming::Installed(owner.peer))
+                    .is_ok()
+                {
+                    inlet.wake.notify_one();
+                }
+                let Some(p) = pending else { return };
+                if p.owner != owner
+                    || now >= p.since + HANDSHAKE_TTL
+                    || !same_writer(p.writer.as_ref(), writer.as_ref())
+                {
+                    return;
+                }
+                for (received, local, bytes) in p.records {
+                    if !inlet.deliver(
+                        owner.peer,
+                        addr,
+                        &bytes,
+                        local.zip(writer.clone()),
+                        received,
+                        None,
+                    ) {
+                        break;
+                    }
+                }
             }
             other => self.routes.apply(other),
         }
     }
     fn dispatch(&mut self, source: Tuple, bytes: &[u8], tcp: Option<(IpAddr, Writer)>) {
         let at = Instant::now();
-        let (owner, check) = if bytes.starts_with(&[0, 1]) {
+        let writer = tcp.as_ref().map(|(_, w)| w);
+        if bytes.starts_with(&[0, 1]) {
             let Ok(msg) = StunMessage::parse(bytes) else {
                 return;
             };
@@ -335,32 +478,43 @@ impl Dispatcher {
             let Some(&owner) = self.routes.ice.get(local) else {
                 return;
             };
-            (owner, Some((msg.trans_id(), msg.use_candidate())))
-        } else {
-            let Some(owner) = self.routes.lookup(source, at) else {
+            let routed = self.routed(source, at, writer);
+            if self.pending.get(&source).is_some_and(|p| {
+                p.owner != owner
+                    || p.since + HANDSHAKE_TTL <= at
+                    || !same_writer(p.writer.as_ref(), writer)
+            }) {
+                self.pending.remove(&source);
+            }
+            let check = Some((msg.trans_id(), msg.use_candidate()));
+            if !self.inlets[owner.shard].deliver(owner.peer, source, bytes, tcp.clone(), at, check)
+            {
+                self.pending.remove(&source);
+                return;
+            }
+            if routed.is_none() && self.pending.len() < MAX_HANDSHAKES {
+                self.pending.entry(source).or_insert_with(|| Handshake {
+                    owner,
+                    since: at,
+                    writer: tcp.map(|(_, w)| w),
+                    records: Vec::new(),
+                    bytes: 0,
+                });
+            }
+        } else if let Some(owner) = self.routed(source, at, writer) {
+            self.inlets[owner.shard].deliver(owner.peer, source, bytes, tcp, at, None);
+        } else if dtls(bytes) {
+            let Some(p) = self.pending.get_mut(&source) else {
                 return;
             };
-            (owner, None)
-        };
-        let inlet = &mut self.inlets[owner.shard];
-        let Ok(bytes) = inlet.arena.store(bytes) else {
-            return;
-        };
-        let (local, writer) = tcp.unzip();
-        if inlet
-            .queue
-            .try_push(Datagram {
-                peer: owner.peer,
-                source,
-                local,
-                check,
-                at,
-                bytes,
-                writer,
-            })
-            .is_ok()
-        {
-            inlet.wake.notify_one()
+            if at < p.since + HANDSHAKE_TTL
+                && same_writer(p.writer.as_ref(), writer)
+                && p.records.len() < FLIGHT_PACKETS
+                && p.bytes + bytes.len() <= FLIGHT_BYTES
+            {
+                p.bytes += bytes.len();
+                p.records.push((at, tcp.map(|(ip, _)| ip), bytes.to_vec()));
+            }
         }
     }
     async fn run(
@@ -371,13 +525,22 @@ impl Dispatcher {
     ) {
         let mut buf = vec![0; 65536];
         let mut streams = JoinSet::new();
+        let mut expiry = None;
         let (tx, mut frames) = mpsc::channel::<TcpPacket>(256);
         loop {
             for _ in 0..BURST {
                 let Ok(c) = routes.try_recv() else { break };
                 self.apply(c)
             }
+            if expiry.is_none() && !self.pending.is_empty() {
+                expiry = self.pending.values().map(|p| p.since + HANDSHAKE_TTL).min();
+            }
             tokio::select! {
+                _ = async { sleep_until(expiry.unwrap().into()).await }, if expiry.is_some() => {
+                    let now = Instant::now();
+                    self.pending.retain(|_, p| p.since + HANDSHAKE_TTL > now);
+                    expiry = None;
+                }
                 cmd = routes.recv() => match cmd {
                     Some(c) => self.apply(c),
                     None => return,
@@ -596,12 +759,12 @@ impl Mux {
         for index in 0..count {
             let (queue, incoming) = spsc::channel(1024);
             let wake = Arc::new(Notify::new());
+            let (tx, control) = mpsc::channel(256);
             inlets.push(Inlet {
                 queue,
                 arena: PacketArena::new(256, 1024, 16),
                 wake: wake.clone(),
             });
-            let (tx, control) = mpsc::channel(256);
             commands.push(tx);
             let worker = Shard {
                 index,
@@ -623,6 +786,7 @@ impl Mux {
         }
         tasks.spawn(
             Dispatcher {
+                pending: HashMap::new(),
                 routes: Routes::default(),
                 inlets,
             }
@@ -714,6 +878,10 @@ impl Consent {
     fn allows(&self, addr: Tuple, now: Instant) -> bool {
         self.path(addr, now).is_some()
     }
+    fn matches(&self, addr: Tuple, now: Instant, writer: Option<&Writer>) -> bool {
+        self.allows(addr, now)
+            && (addr.0 != Protocol::Tcp || same_writer(self.writers.get(&addr.1), writer))
+    }
     fn prune(&mut self, now: Instant) {
         self.selected = self.selected.filter(|p| p.until > now);
         self.candidates.retain(|p| p.until > now);
@@ -759,7 +927,40 @@ impl Consent {
         true
     }
 }
+// Only a successful ICE check can open this outbound staging area. The
+// dispatcher acknowledges nomination via the owning shard's inlet.
+struct Flight {
+    dest: Tuple,
+    since: Instant,
+    writer: Option<Writer>,
+    records: VecDeque<Pending>,
+    ready: bool,
+}
+impl Flight {
+    fn matches(&self, dest: Tuple, at: Instant, writer: Option<&Writer>) -> bool {
+        self.dest == dest
+            && self.since <= at
+            && at < self.since + HANDSHAKE_TTL
+            && same_writer(self.writer.as_ref(), writer)
+    }
+    fn stage(&mut self, item: Pending) -> bool {
+        if self.records.len() >= FLIGHT_PACKETS
+            || self
+                .records
+                .iter()
+                .map(|p| p.tx.contents.len())
+                .sum::<usize>()
+                + item.tx.contents.len()
+                > FLIGHT_BYTES
+        {
+            return false;
+        }
+        self.records.push_back(item);
+        true
+    }
+}
 struct Member {
+    flights: Vec<Flight>,
     room: RoomKey,
     peer: Peer,
     consent: SharedPaths,
@@ -781,7 +982,7 @@ pub struct Shard {
     routes: mpsc::Sender<Route>,
     timers: Timers,
     peers: HashMap<PeerKey, Member>,
-    incoming: spsc::Consumer<Datagram>,
+    incoming: spsc::Consumer<Incoming>,
     wake: Arc<Notify>,
     ready: VecDeque<PeerKey>,
     queued: HashSet<PeerKey>,
@@ -831,6 +1032,7 @@ impl Shard {
                 consent,
                 frag,
                 probes: HashMap::new(),
+                flights: Vec::new(),
             },
         );
         self.schedule(key);
@@ -864,6 +1066,7 @@ impl Shard {
                 .map_err(invalid)?;
             member.frag = frag;
             member.probes.clear();
+            member.flights.clear();
         }
         self.schedule(key);
         result
@@ -882,6 +1085,9 @@ impl Shard {
             return;
         };
         let Some(destination) = self.config.destination(d.source, d.local) else {
+            if d.check.is_some() {
+                let _ = self.routes.try_send(Route::Rejected(owner, d.source, d.at));
+            }
             return;
         };
         let (proto, source) = d.source;
@@ -898,12 +1104,50 @@ impl Shard {
                     member.probes.insert(source, w.clone());
                 }
             }
+            // Simultaneous UDP and TCP checks must not evict one another.
+            if !member
+                .consent
+                .load()
+                .matches(d.source, d.at, d.writer.as_ref())
+            {
+                member.flights.retain(|f| {
+                    d.at < f.since + HANDSHAKE_TTL
+                        && (f.dest != d.source || same_writer(f.writer.as_ref(), d.writer.as_ref()))
+                });
+                if !member
+                    .flights
+                    .iter()
+                    .any(|f| f.matches(d.source, d.at, d.writer.as_ref()))
+                {
+                    if member.flights.len() == MAX_CANDIDATES {
+                        member.flights.remove(0);
+                    }
+                    member.flights.push(Flight {
+                        dest: d.source,
+                        since: d.at,
+                        writer: d.writer.clone(),
+                        records: VecDeque::new(),
+                        ready: false,
+                    });
+                }
+            }
             if self
                 .routes
                 .try_send(Route::Verified(owner, d.source, nom, d.at, d.writer))
                 .is_err()
             {
                 self.dropped.0 += 1
+            }
+        } else if d.check.is_some() {
+            member
+                .flights
+                .retain(|f| !f.matches(d.source, d.at, d.writer.as_ref()));
+            if self
+                .routes
+                .try_send(Route::Rejected(owner, d.source, d.at))
+                .is_err()
+            {
+                self.dropped.0 += 1;
             }
         }
         self.schedule(d.peer);
@@ -942,8 +1186,25 @@ impl Shard {
         let now = Instant::now();
         let paths = m.consent.load();
         let mut transmitting = None;
+        // The notification is only a wakeup. Consent for this peer,
+        // protocol, tuple and TCP connection is the actual release barrier.
+        m.flights.retain_mut(|f| {
+            if now >= f.since + HANDSHAKE_TTL {
+                return false;
+            }
+            if paths.matches(f.dest, now, f.writer.as_ref()) {
+                f.ready = true;
+                return true;
+            }
+            !f.ready
+        });
         for _ in 0..BURST {
-            let Some(Pending { tx, grant }) = m.peer.next_pending(now) else {
+            let staged = m
+                .flights
+                .iter_mut()
+                .filter(|f| f.ready)
+                .find_map(|f| f.records.pop_front());
+            let Some(Pending { tx, grant }) = staged.or_else(|| m.peer.next_pending(now)) else {
                 break;
             };
             let dest = (tx.proto, tx.destination);
@@ -951,6 +1212,22 @@ impl Shard {
             let path = if stun {
                 None
             } else {
+                // A new TCP connection can reuse an old tuple before its
+                // nomination replaces the old writer. Never send its hello on
+                // the old connection, even when that tuple still has consent.
+                if dtls(&tx.contents) {
+                    if let Some(f) = m
+                        .flights
+                        .iter_mut()
+                        .rev()
+                        .find(|f| f.dest == dest && !f.ready)
+                    {
+                        if !f.stage(Pending { tx, grant }) {
+                            self.dropped.0 += 1;
+                        }
+                        continue;
+                    }
+                }
                 let Some(path) = paths.path(dest, now) else {
                     self.dropped.0 += 1;
                     continue;
@@ -999,6 +1276,7 @@ impl Shard {
         {
             let _ = self.routes.try_send(Route::Selected(owner, dest, now));
         }
+        m.flights.retain(|f| !f.ready || !f.records.is_empty());
         if m.peer.queue_empty() {
             m.probes.clear()
         }
@@ -1032,8 +1310,13 @@ impl Shard {
                 let Some(d) = self.incoming.try_pop() else {
                     break;
                 };
-                if let Some(m) = self.peers.get(&d.peer) {
-                    lanes[m.peer.priority(&d.bytes) as usize].push_back(d);
+                match d {
+                    Incoming::Packet(d) => {
+                        if let Some(m) = self.peers.get(&d.peer) {
+                            lanes[m.peer.priority(&d.bytes) as usize].push_back(d);
+                        }
+                    }
+                    Incoming::Installed(peer) => self.schedule(peer),
                 }
                 if i == BURST - 1 {
                     self.wake.notify_one()
@@ -1079,7 +1362,10 @@ impl Shard {
                     callback(&mut self, room, key, event);
                 }
                 self.flush(key);
-                if self.peers.get(&key).is_some_and(|m| m.peer.has_pending()) {
+                if self.peers.get(&key).is_some_and(|m| {
+                    m.peer.has_pending()
+                        || m.flights.iter().any(|f| f.ready && !f.records.is_empty())
+                }) {
                     self.schedule(key)
                 }
             }
@@ -1150,6 +1436,170 @@ mod tests {
         pin::Pin,
         task::{Context, Poll},
     };
+    fn handshake_fixture() -> (Dispatcher, spsc::Consumer<Incoming>, Owner, Vec<u8>) {
+        let (queue, rx) = spsc::channel(512);
+        let mut d = Dispatcher {
+            routes: Routes::default(),
+            pending: HashMap::new(),
+            inlets: vec![Inlet {
+                queue,
+                arena: PacketArena::new(512, 8, 4),
+                wake: Arc::default(),
+            }],
+        };
+        let owner = Owner {
+            shard: 0,
+            peer: PeerKey::new(1, 1),
+        };
+        d.apply(Route::Register(
+            owner,
+            "test".into(),
+            SharedPaths::default(),
+        ));
+        let check = crate::tests::check(
+            "a=ice-ufrag:remote",
+            "a=ice-ufrag:test\na=ice-pwd:secret",
+            true,
+            true,
+        );
+        (d, rx, owner, check)
+    }
+
+    #[test]
+    fn nomination_releases_only_bounded_dtls_in_arrival_order() {
+        let (mut d, mut rx, owner, check) = handshake_fixture();
+        let src = (Protocol::Udp, crate::tests::address(10001));
+        d.dispatch(src, &[22, 0], None); // no pending check
+        d.dispatch(src, &check, None);
+        let Some(Incoming::Packet(request)) = rx.try_pop() else {
+            panic!()
+        };
+        d.dispatch(src, &[128, 96], None);
+        d.dispatch(src, &[128, 200], None);
+        d.dispatch(src, &[22; FLIGHT_BYTES + 1], None);
+        for n in 1..=5 {
+            d.dispatch(src, &[22, n], None);
+        }
+        d.apply(Route::Verified(owner, src, false, request.at, None));
+        assert!(rx.try_pop().is_none());
+        d.dispatch(src, &check, None);
+        let Some(Incoming::Packet(nomination)) = rx.try_pop() else {
+            panic!()
+        };
+        d.apply(Route::Verified(owner, src, true, nomination.at, None));
+        assert!(matches!(rx.try_pop(), Some(Incoming::Installed(_))));
+        for n in 1..=4 {
+            let Some(Incoming::Packet(packet)) = rx.try_pop() else {
+                panic!()
+            };
+            assert_eq!(&*packet.bytes, &[22, n]);
+        }
+        assert!(rx.try_pop().is_none());
+        assert!(d.pending.is_empty());
+    }
+
+    #[test]
+    fn provisional_tcp_records_are_bound_to_connection_and_local_ip() {
+        let (mut d, mut rx, owner, check) = handshake_fixture();
+        let src = (Protocol::Tcp, crate::tests::address(10002));
+        let ip = "192.168.2.188".parse().unwrap();
+        let (a, _one) = mpsc::channel(4);
+        let (b, _two) = mpsc::channel(4);
+        d.dispatch(src, &check, Some((ip, a.clone())));
+        d.dispatch(src, &[22, 1], Some((ip, a.clone())));
+        d.dispatch(src, &check, Some((ip, b.clone())));
+        d.dispatch(src, &[22, 2], Some((ip, a.clone())));
+        d.dispatch(src, &[22, 3], Some((ip, b.clone())));
+        for _ in 0..2 {
+            assert!(matches!(rx.try_pop(), Some(Incoming::Packet(_))));
+        }
+        d.apply(Route::Verified(
+            owner,
+            src,
+            true,
+            Instant::now(),
+            Some(b.clone()),
+        ));
+        assert!(matches!(rx.try_pop(), Some(Incoming::Installed(_))));
+        let Some(Incoming::Packet(p)) = rx.try_pop() else {
+            panic!()
+        };
+        assert_eq!(p.local, Some(ip));
+        assert_eq!(&*p.bytes, &[22, 3]);
+        assert!(p.writer.unwrap().same_channel(&b));
+        d.dispatch(src, &[22, 4], Some((ip, a)));
+        assert!(rx.try_pop().is_none());
+    }
+
+    #[test]
+    fn provisional_tuple_capacity_expiry_generation_conflict_and_forget() {
+        let (mut d, mut rx, owner, check) = handshake_fixture();
+        let addr = |port| (Protocol::Udp, crate::tests::address(port));
+        for i in 1..=MAX_HANDSHAKES + 1 {
+            d.dispatch(addr(i as u16), &check, None);
+            assert!(matches!(rx.try_pop(), Some(Incoming::Packet(_))));
+        }
+        assert_eq!(d.pending.len(), MAX_HANDSHAKES);
+        d.dispatch(addr(1), &[22], None);
+        d.pending.get_mut(&addr(1)).unwrap().since -= HANDSHAKE_TTL;
+        d.apply(Route::Verified(owner, addr(1), true, Instant::now(), None));
+        d.dispatch(addr(2), &[22], None);
+        let next = Owner {
+            peer: PeerKey::new(1, 2),
+            ..owner
+        };
+        d.apply(Route::Register(next, "new".into(), SharedPaths::default()));
+        d.apply(Route::Verified(next, addr(2), true, Instant::now(), None));
+        assert!(matches!(rx.try_pop(), Some(Incoming::Installed(k)) if k == owner.peer));
+        assert!(matches!(rx.try_pop(), Some(Incoming::Installed(k)) if k == next.peer));
+        assert!(rx.try_pop().is_none());
+        d.apply(Route::Forget(owner));
+        assert!(d.pending.is_empty());
+    }
+
+    // Feed the real shard an invalid MESSAGE-INTEGRITY check and examine
+    // both queues, so a silent DTLS rejection inside str0m cannot hide a leak.
+    #[tokio::test]
+    async fn failed_ice_authentication_discards_forged_dtls_before_shard_delivery() {
+        use crate::tests::{address, check, peer};
+        use str0m::media::{Direction, MediaKind};
+        let mux = Mux::bind(address(0), 1, |_, _, _, _| {}).await.unwrap();
+        let room = RoomKey::new(1, 1);
+        mux.call(room, move |s| {
+            let (mut dispatcher, mut rx, owner, _) = handshake_fixture();
+            let (updates, mut results) = mpsc::channel(8);
+            s.routes = updates;
+            s.join(room, owner.peer, false).unwrap();
+            dispatcher.apply(results.try_recv().unwrap());
+            let (_, offer) = peer(3, false, false)
+                .offer(MediaKind::Audio, Direction::SendOnly, "mic".into())
+                .unwrap();
+            let answer = s.with_peer(owner.peer, |p| p.answer(&offer)).unwrap();
+            let src = (Protocol::Udp, address(12003));
+            for good in [false, true] {
+                dispatcher.dispatch(src, &check(&offer, &answer, good, true), None);
+                if !good {
+                    dispatcher.dispatch(src, &[22, 1, 2], None);
+                    assert_eq!(dispatcher.pending[&src].records.len(), 1);
+                }
+                let Some(Incoming::Packet(packet)) = rx.try_pop() else {
+                    panic!()
+                };
+                s.input(packet);
+                let result = results.try_recv().unwrap();
+                assert_eq!(matches!(result, Route::Verified(..)), good);
+                dispatcher.apply(result);
+                assert!(dispatcher.pending.is_empty());
+                if good {
+                    assert!(matches!(rx.try_pop(), Some(Incoming::Installed(_))));
+                }
+                assert!(rx.try_pop().is_none());
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn match_lan_tailscale_and_nat_destinations() {
         let lan: IpAddr = "192.168.2.188".parse().unwrap();
