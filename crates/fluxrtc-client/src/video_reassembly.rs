@@ -9,6 +9,8 @@ pub const MTU: usize = MAX_PAYLOAD;
 const REORDER_LIMIT: u16 = 24;
 const HOLD: u64 = 15_000;
 const PLI_INTERVAL: u64 = 250_000;
+const MAX_RETRY: u64 = 1_000_000;
+pub const MAX_READY_BYTES: usize = 16 * 1024 * 1024;
 const PREFIX: &[u8] = &[0, 0, 0, 1];
 const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -43,44 +45,59 @@ fn valid(h: u8) -> bool {
 
 /// Returns ordered RTP payloads. Set marker only on the last payload.
 pub fn packetize(frame: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
-    if frame.len() > MAX_FRAME {
-        return Err("H264 frame too large");
-    }
-    let units: Vec<_> = annex_units(frame).take(65_537).collect();
-    if units.len() > 65536 || !frame.starts_with(&[0, 0, 1]) && !frame.starts_with(PREFIX) {
+    let mut packets = Vec::new();
+    packetize_into(frame, &mut Vec::new(), |p, _| packets.push(p.to_vec()))?;
+    Ok(packets)
+}
+
+/// Emit borrowed RTP payloads synchronously, passing marker only on the last.
+/// Single NAL units borrow input directly. FU-A and STAP-A reuse one MTU buffer.
+pub fn packetize_into(
+    frame: &[u8],
+    scratch: &mut Vec<u8>,
+    mut emit: impl FnMut(&[u8], bool),
+) -> Result<(), &'static str> {
+    if frame.len() > MAX_FRAME || !frame.starts_with(&[0, 0, 1]) && !frame.starts_with(PREFIX) {
         return Err("invalid access unit");
     }
-    if units.is_empty() || units.iter().any(|u| u.is_empty() || !valid(u[0])) {
-        return Err("invalid Annex-B");
+    // Validate before emitting to avoid sending a prefix of an invalid AU.
+    for (i, nal) in annex_units(frame).enumerate() {
+        if i >= 65536 || nal.is_empty() || !valid(nal[0]) {
+            return Err("invalid Annex-B");
+        }
     }
-    let mut units = units.into_iter().peekable();
-    let mut packets = Vec::new();
+    let mut units = annex_units(frame).peekable();
     while let Some(nal) = units.next() {
         let ty = nal[0] & 31;
         if ty == 7 {
             if let Some(&pps) = units.peek() {
                 if pps[0] & 31 == 8 && 5 + nal.len() + pps.len() <= MTU {
-                    let mut stap = vec![24 | (nal[0] & 0x60).max(pps[0] & 0x60)];
-                    for n in [nal, pps] {
-                        stap.extend((n.len() as u16).to_be_bytes());
-                        stap.extend(n);
+                    scratch.clear();
+                    scratch.reserve(MTU);
+                    scratch.push(24 | (nal[0] & 0x60).max(pps[0] & 0x60));
+                    for part in [nal, pps] {
+                        scratch.extend((part.len() as u16).to_be_bytes());
+                        scratch.extend_from_slice(part);
                     }
-                    packets.push(stap);
                     units.next();
+                    emit(scratch, units.peek().is_none());
                     continue;
                 }
             }
         }
+        let marker = units.peek().is_none();
         if nal.len() <= MTU {
-            packets.push(nal.to_vec());
+            emit(nal, marker);
             continue;
         }
         let chunks = nal[1..].chunks(MTU - 2);
         let last = chunks.len() - 1;
+        scratch.clear();
+        scratch.reserve(MTU);
         for (i, part) in chunks.enumerate() {
-            let mut fu = Vec::with_capacity(part.len() + 2);
-            fu.push(28 | (nal[0] & 0x60));
-            fu.push(
+            scratch.clear();
+            scratch.push(28 | (nal[0] & 0x60));
+            scratch.push(
                 ty | if i == 0 {
                     128
                 } else if i == last {
@@ -89,11 +106,11 @@ pub fn packetize(frame: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
                     0
                 },
             );
-            fu.extend(part);
-            packets.push(fu);
+            scratch.extend_from_slice(part);
+            emit(scratch, marker && i == last);
         }
     }
-    Ok(packets)
+    Ok(())
 }
 
 struct Held {
@@ -112,9 +129,14 @@ pub struct Depacketizer {
     frame: Vec<u8>,
     damaged: bool,
     held: Vec<Held>,
+    free_fragments: Vec<Vec<u8>>,
+    spare: Vec<u8>,
+    ready_bytes: usize,
+    partial_due: Option<Tick>,
     ready: VecDeque<(u32, Vec<u8>)>,
     recovering: bool,
-    pli: bool,
+    retry_due: Option<Tick>,
+    retry_us: u64,
     last_pli: Option<Tick>,
 }
 
@@ -135,56 +157,68 @@ pub fn is_refresh(annex_b: &[u8]) -> bool {
 }
 
 impl Depacketizer {
-    pub fn take_pli_at(&mut self, now: Tick) -> bool {
+    /// Drive from deadline() even on a paused screen. True requests one PLI.
+    pub fn poll(&mut self, now: Tick) -> bool {
         self.expire(now);
-        if !self.pli
-            || self
-                .last_pli
-                .is_some_and(|last| now.saturating_sub_us(last) < PLI_INTERVAL)
-        {
+        if !self.retry_due.is_some_and(|due| now >= due) {
             return false;
         }
         self.last_pli = Some(now);
-        self.pli = false;
+        self.retry_due = Some(now.saturating_add_us(self.retry_us));
+        self.retry_us = (self.retry_us * 2).min(MAX_RETRY);
         true
+    }
+    pub fn take_pli_at(&mut self, now: Tick) -> bool {
+        self.poll(now)
     }
     pub fn awaiting_refresh(&self) -> bool {
         self.recovering
     }
     pub fn request_recovery(&mut self) {
+        if self.recovering {
+            return;
+        }
         self.recovering = true;
-        self.pli = true;
+        self.retry_us = PLI_INTERVAL;
+        self.retry_due = Some(
+            self.last_pli
+                .map_or(Tick::ZERO, |t| t.saturating_add_us(PLI_INTERVAL)),
+        );
     }
     fn reset(&mut self) {
         self.frame.clear();
         self.fu = None;
         self.damaged = false;
         self.timestamp = None;
+        self.partial_due = None;
     }
-
     pub fn deadline(&self) -> Option<Tick> {
-        // Requests made during cooldown must also reach a paused/static
-        // screen, even if no further packet arrives to wake the receiver.
-        let retry = self
-            .last_pli
-            .filter(|_| self.pli)
-            .map(|last| last.saturating_add_us(PLI_INTERVAL));
-        self.held.iter().map(|p| p.deadline).chain(retry).min()
+        self.held
+            .iter()
+            .map(|p| p.deadline)
+            .chain(self.partial_due)
+            .chain(self.retry_due)
+            .min()
     }
     pub fn expire(&mut self, now: Tick) {
-        // Expire only holes whose own hold budget is spent.
+        if self.partial_due.is_some_and(|deadline| deadline <= now) {
+            self.reset();
+            self.request_recovery();
+        }
         while self.held.iter().any(|p| p.deadline <= now) {
-            self.skip_gap();
+            self.skip_gap(now)
         }
     }
-    // Discard the partial AU, but preserve any complete refresh in the burst.
-    fn skip_gap(&mut self) {
+    fn consume_held(&mut self, now: Tick) {
+        let p = self.held.pop().expect("checked held packet");
+        self.ordered(now, p.seq, p.ts, p.marker, &p.data);
+        self.free_fragments.push(p.data);
+    }
+    fn skip_gap(&mut self, now: Tick) {
         self.reset();
         self.request_recovery();
-        if let Some(p) = self.held.pop() {
-            self.ordered(p.seq, p.ts, p.marker, &p.data);
-            self.drain_contiguous();
-        }
+        self.consume_held(now);
+        self.drain_contiguous(now);
     }
     /// Returns one complete AU. A single repaired hole can release more than
     /// one AU. Drain those via pop_ready before accepting more packets.
@@ -200,7 +234,26 @@ impl Depacketizer {
         self.pop_ready().map(|(_, frame)| frame)
     }
     pub fn pop_ready(&mut self) -> Option<(u32, Vec<u8>)> {
-        self.ready.pop_front()
+        let frame = self.ready.pop_front()?;
+        self.ready_bytes -= frame.1.capacity();
+        Some(frame)
+    }
+    /// Swap the previous output buffer back into assembly. Two buffers
+    /// suffice for a sequential producer and consumer after warmup.
+    pub fn pop_ready_into(&mut self, out: &mut Vec<u8>) -> Option<u32> {
+        let (timestamp, frame) = self.pop_ready()?;
+        let mut previous = std::mem::replace(out, frame);
+        previous.clear();
+        if previous.capacity() <= MAX_FRAME && previous.capacity() > self.spare.capacity() {
+            self.spare = previous;
+        }
+        if self.frame.is_empty() && self.frame.capacity() < self.spare.capacity() {
+            std::mem::swap(&mut self.frame, &mut self.spare);
+        }
+        Some(timestamp)
+    }
+    pub fn ready_bytes(&self) -> usize {
+        self.ready_bytes
     }
     pub fn push_at(&mut self, now: Tick, seq: u16, ts: u32, marker: bool, data: &[u8]) {
         self.expire(now);
@@ -210,7 +263,8 @@ impl Depacketizer {
             return;
         }
         if data.is_empty() || data.len() > MTU {
-            self.held.clear();
+            self.free_fragments
+                .extend(self.held.drain(..).map(|p| p.data));
             self.reset();
             self.next = Some(seq.wrapping_add(1));
             self.request_recovery();
@@ -218,7 +272,7 @@ impl Depacketizer {
         }
         if gap > REORDER_LIMIT {
             while !self.held.is_empty() {
-                self.skip_gap();
+                self.skip_gap(now);
             }
             self.reset();
             self.request_recovery();
@@ -229,29 +283,34 @@ impl Depacketizer {
                 .held
                 .binary_search_by(|p| gap.cmp(&p.seq.wrapping_sub(expected)))
             {
+                let mut buffer = self
+                    .free_fragments
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(MTU));
+                buffer.clear();
+                buffer.extend_from_slice(data);
                 self.held.insert(
                     i,
                     Held {
                         seq,
                         ts,
                         marker,
-                        data: data.to_vec(),
+                        data: buffer,
                         deadline: now.saturating_add_us(HOLD),
                     },
                 );
             }
             return;
         }
-        self.ordered(seq, ts, marker, data);
-        self.drain_contiguous();
+        self.ordered(now, seq, ts, marker, data);
+        self.drain_contiguous(now);
     }
-    fn drain_contiguous(&mut self) {
+    fn drain_contiguous(&mut self, now: Tick) {
         while self.held.last().is_some_and(|p| Some(p.seq) == self.next) {
-            let p = self.held.pop().unwrap();
-            self.ordered(p.seq, p.ts, p.marker, &p.data);
+            self.consume_held(now);
         }
     }
-    fn ordered(&mut self, seq: u16, ts: u32, marker: bool, data: &[u8]) {
+    fn ordered(&mut self, now: Tick, seq: u16, ts: u32, marker: bool, data: &[u8]) {
         self.next = Some(seq.wrapping_add(1));
         if self.timestamp.is_some_and(|old| old != ts) {
             self.request_recovery();
@@ -263,27 +322,46 @@ impl Depacketizer {
             self.request_recovery();
         }
         if !marker {
+            self.partial_due = Some(now.saturating_add_us(HOLD));
             return;
         }
         if !self.damaged {
-            if self.ready.len() > usize::from(REORDER_LIMIT) {
+            let full = self.ready.len() > usize::from(REORDER_LIMIT)
+                || self.ready_bytes + self.frame.capacity() > MAX_READY_BYTES;
+            if (full || self.recovering) && !is_refresh(&self.frame) {
                 self.request_recovery();
-            } else if self.recovering && !is_refresh(&self.frame) {
-                self.pli = true;
             } else {
+                if full {
+                    // A complete refresh supersedes every queued dependency.
+                    self.ready.clear();
+                    self.ready_bytes = 0;
+                }
                 self.recovering = false;
-                self.pli = false;
+                self.retry_due = None;
+                self.ready_bytes += self.frame.capacity();
                 self.ready.push_back((ts, std::mem::take(&mut self.frame)));
+                std::mem::swap(&mut self.frame, &mut self.spare);
             }
         }
         self.reset();
     }
 
+    fn fits(&mut self, extra: usize) -> bool {
+        let needed = self.frame.len() + extra;
+        if needed > MAX_FRAME {
+            return false;
+        }
+        // Stop geometric growth from overshooting the retained byte cap.
+        if needed > self.frame.capacity() && self.frame.capacity() > MAX_FRAME / 2 {
+            self.frame.reserve_exact(MAX_FRAME - self.frame.len());
+        }
+        true
+    }
     fn append(&mut self, data: &[u8]) -> bool {
         let Some((&h, mut body)) = data.split_first() else {
             return false;
         };
-        if h & 128 != 0 || self.frame.len() + data.len() + 4 > MAX_FRAME {
+        if h & 128 != 0 {
             return false;
         }
         if h & 31 == 28 {
@@ -291,7 +369,9 @@ impl Depacketizer {
                 return false;
             };
             let header = (h & 0x60) | (f & 31);
-            if frag.is_empty() || !valid(header) || f & 32 != 0 || f & 192 == 192 {
+            // RFC 6184 §5.8: ignore R, permit empty fragmentation units.
+            let prefix = if f & 128 != 0 { PREFIX.len() + 1 } else { 0 };
+            if !valid(header) || f & 192 == 192 || !self.fits(prefix + frag.len()) {
                 return false;
             }
             if f & 128 != 0 {
@@ -314,6 +394,9 @@ impl Depacketizer {
             return false;
         }
         if valid(h) {
+            if !self.fits(PREFIX.len() + data.len()) {
+                return false;
+            }
             self.frame.extend(PREFIX);
             self.frame.extend(data);
             return true;
@@ -327,7 +410,7 @@ impl Depacketizer {
             }
             let n = u16::from_be_bytes([body[0], body[1]]) as usize;
             body = &body[2..];
-            if n == 0 || n > body.len() || !valid(body[0]) || self.frame.len() + 4 + n > MAX_FRAME {
+            if n == 0 || n > body.len() || !valid(body[0]) || !self.fits(PREFIX.len() + n) {
                 return false;
             }
             self.frame.extend(PREFIX);
@@ -342,8 +425,126 @@ impl Depacketizer {
 mod tests {
     use super::*;
     #[test]
-    fn oversize_and_reserved_fragments_trigger_recovery() {
-        for data in [vec![1; MTU + 1], vec![28, 161, 42], vec![28, 129]] {
+    fn full_ready_queue_accepts_refresh_and_cancels_retry() {
+        let mut d = Depacketizer::default();
+        for seq in 0..=REORDER_LIMIT {
+            d.push_at(Tick::ZERO, seq, u32::from(seq), true, &[1, 5]);
+        }
+        d.request_recovery();
+        assert!(d.poll(Tick::ZERO));
+        d.push_at(
+            Tick(1),
+            REORDER_LIMIT + 1,
+            100,
+            true,
+            &[24, 0, 2, 7, 1, 0, 2, 8, 1, 0, 2, 5, 1],
+        );
+        assert!(!d.awaiting_refresh());
+        assert_eq!(d.deadline(), None);
+        assert_eq!(d.pop_ready().unwrap().0, 100);
+        assert_eq!(d.ready_bytes(), 0);
+    }
+    #[test]
+    fn static_fu_loss_requests_and_retries_until_complete_refresh() {
+        let mut d = Depacketizer::default();
+        d.push_at(Tick::ZERO, 1, 1, false, &[0x7c, 0x85, 7]);
+        assert_eq!(d.deadline(), Some(Tick(15000)));
+        d.push_at(Tick(10000), 2, 1, false, &[0x7c, 5, 7]);
+        d.push_at(Tick(20000), 2, 1, false, &[0x7c, 5, 7]); // duplicate is not progress
+        assert_eq!(d.deadline(), Some(Tick(25000)));
+        assert!(!d.poll(Tick(24999)));
+        for t in [25, 275, 775, 1775, 2775] {
+            assert_eq!(d.deadline(), Some(Tick::from_millis(t)));
+            assert!(!d.poll(Tick::from_millis(t - 1)));
+            assert!(d.poll(Tick::from_millis(t)));
+        }
+        assert!(d.frame.is_empty());
+        assert!(d.awaiting_refresh());
+        d.push_at(
+            Tick::from_millis(2800),
+            3,
+            2,
+            false,
+            &[24, 0, 2, 7, 1, 0, 2, 8, 1],
+        );
+        assert!(d.awaiting_refresh());
+        d.push_at(Tick::from_millis(2801), 4, 2, true, &[0x65, 1]);
+        assert!(is_refresh(&d.pop_ready().unwrap().1));
+        assert_eq!(d.deadline(), None);
+        assert!(!d.poll(Tick::from_secs(10)));
+    }
+    #[test]
+    fn receive_empty_and_reserved_fu_headers() {
+        let mut d = Depacketizer::default();
+        for (i, payload) in [
+            &[0x7c, 0xa5][..],
+            &[0x7c, 0x25, 2, 3],
+            &[0x7c, 0x05],
+            &[0x7c, 0x65],
+        ]
+        .iter()
+        .enumerate()
+        {
+            d.push_at(Tick::ZERO, i as u16, 7, i == 3, payload);
+        }
+        assert_eq!(d.pop_ready(), Some((7, vec![0, 0, 0, 1, 0x65, 2, 3])));
+        assert!(!d.awaiting_refresh());
+    }
+    #[test]
+    fn maximum_annex_b_round_trip_and_ready_byte_limit() {
+        let mut frame = vec![0x44; MAX_FRAME];
+        frame[..5].copy_from_slice(&[0, 0, 0, 1, 0x65]);
+        let mut scratch = Vec::with_capacity(MTU);
+        let ptr = scratch.as_ptr();
+        let mut d = Depacketizer::default();
+        let mut seq = 0;
+        packetize_into(&frame, &mut scratch, |p, marker| {
+            assert_eq!(p.as_ptr(), ptr);
+            d.push_at(Tick::ZERO, seq, 1, marker, p);
+            seq += 1;
+        })
+        .unwrap();
+        assert_eq!(d.ready_bytes(), MAX_READY_BYTES);
+        d.push_at(Tick::ZERO, seq, 2, true, &[1, 5]);
+        assert!(d.awaiting_refresh());
+        assert_eq!(d.ready_bytes(), MAX_READY_BYTES);
+        assert_eq!(d.pop_ready(), Some((1, frame)));
+        assert_eq!(d.ready_bytes(), 0);
+        assert!(d.pop_ready().is_none());
+    }
+    #[test]
+    fn au_and_held_buffers_reused_across_frames() {
+        let mut d = Depacketizer::default();
+        let mut out = Vec::with_capacity(512);
+        let first = out.as_ptr();
+        let mut held = std::ptr::null();
+        for i in 0..8u16 {
+            d.push_at(Tick::ZERO, i * 3, 1, false, &[0x7c, 0x81, 1]);
+            d.push_at(Tick::ZERO, i * 3 + 2, 1, true, &[0x7c, 0x41, 3]);
+            if i == 0 {
+                held = d.held[0].data.as_ptr()
+            }
+            assert_eq!(held, d.held[0].data.as_ptr());
+            d.push_at(Tick::ZERO, i * 3 + 1, 1, false, &[0x7c, 1, 2]);
+            assert_eq!(d.pop_ready_into(&mut out), Some(1));
+            assert_eq!(out, [0, 0, 0, 1, 0x61, 1, 2, 3]);
+            if i % 2 == 1 {
+                assert_eq!(first, out.as_ptr());
+            }
+        }
+    }
+    #[test]
+    fn reject_oversize_final_fragment() {
+        let mut d = Depacketizer::default();
+        d.push_at(Tick::ZERO, 1, 1, false, &[0x7c, 0x85]);
+        d.frame.resize(MAX_FRAME, 1);
+        d.push_at(Tick::ZERO, 2, 1, true, &[0x7c, 0x45, 1]);
+        assert!(d.poll(Tick::ZERO));
+        assert!(d.pop_ready().is_none());
+    }
+    #[test]
+    fn oversize_and_invalid_fragments_trigger_recovery() {
+        for data in [vec![1; MTU + 1], vec![28, 193, 42], vec![28, 128]] {
             let mut d = Depacketizer::default();
             d.push_at(Tick::ZERO, 0, 1, false, &data);
             assert!(d.take_pli_at(Tick::ZERO));
@@ -367,7 +568,7 @@ mod tests {
         d.push_at(Tick::ZERO, 0, 1, false, &[1]);
         d.push_at(Tick::ZERO, 2, 1, true, &[1]);
         d.push_at(Tick(14000), 4, 2, true, &[0x65, 5]);
-        d.expire(Tick(15000));
+        assert!(d.poll(Tick(15000)));
         assert_eq!(d.deadline(), Some(Tick(29000)));
         d.push_at(Tick(16000), 3, 2, false, &[24, 0, 2, 7, 1, 0, 2, 8, 1]);
         assert!(is_refresh(&d.pop_ready().unwrap().1));

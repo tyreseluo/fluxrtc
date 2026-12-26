@@ -1,15 +1,16 @@
 //! One bounded jitter buffer per SSRC, for 20 ms audio packets. RTP timestamps
 //! identify media; sequence numbers distinguish reordered arrivals for timing.
 use crate::{
-    red_uplink::{unpack, Block, RedError},
+    red_uplink::{unpack_blocks, Block, RedError},
     MAX_PAYLOAD,
 };
 use fluxrtc_proto::Tick;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 const WINDOW: usize = 64;
 const FRAME_US: u64 = 20_000;
 const CAPACITY: usize = 32;
+const REBASE_AFTER: u8 = 5;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Recovery {
@@ -29,12 +30,32 @@ pub trait AudioDecoder {
 // displace an otherwise decodable redundant block.
 #[derive(Default)]
 struct Slot {
-    primary: Option<Packet>,
-    red: Option<Packet>,
+    index: Option<i64>,
+    primary: Packet,
+    red: Packet,
+}
+impl Slot {
+    fn reset(&mut self, index: Option<i64>) {
+        self.index = index;
+        self.primary.data.clear();
+        self.red.data.clear();
+    }
+    fn packet(&self, index: i64, primary: bool) -> Option<&Packet> {
+        let p = if primary { &self.primary } else { &self.red };
+        (self.index == Some(index) && !p.data.is_empty()).then_some(p)
+    }
 }
 struct Packet {
     pt: u8,
     data: Vec<u8>,
+}
+impl Default for Packet {
+    fn default() -> Self {
+        Self {
+            pt: 0,
+            data: Vec::with_capacity(MAX_PAYLOAD),
+        }
+    }
 }
 impl Packet {
     fn block(&self, timestamp: u32) -> Block<'_> {
@@ -97,7 +118,10 @@ pub struct JitterBuffer {
     rate: u32,
     step: u32,
     timing: Timing,
-    packets: HashMap<u32, Slot>,
+    packets: [Slot; CAPACITY],
+    // Unwrapped frame number of next, independent of the RTP clock origin.
+    cursor: i64,
+    late_run: u8,
     next: Option<(u32, Tick)>,
     started: bool,
     plc: PitchPlc,
@@ -111,7 +135,9 @@ impl JitterBuffer {
             rate: rtp_hz,
             step: rtp_hz / 50,
             timing: Timing::default(),
-            packets: HashMap::with_capacity(CAPACITY),
+            packets: std::array::from_fn(|_| Slot::default()),
+            cursor: 0,
+            late_run: 0,
             next: None,
             started: false,
             plc: PitchPlc::new(pcm_hz as usize / 50),
@@ -136,10 +162,10 @@ impl JitterBuffer {
         arrival: Tick,
         payload: &[u8],
     ) -> Result<bool, RedError> {
-        let mut blocks = unpack(timestamp, payload)?;
-        let primary = blocks.pop().ok_or(RedError::Truncated)?;
+        let blocks = unpack_blocks(timestamp, payload)?;
+        let (&primary, history) = blocks.as_slice().split_last().ok_or(RedError::Truncated)?;
         let accepted = self.push(seq, arrival, primary);
-        for block in blocks {
+        for &block in history {
             self.insert(block, false);
         }
         Ok(accepted)
@@ -152,36 +178,67 @@ impl JitterBuffer {
         let (expected, due) = self.next.unwrap_or((ts, arrival.saturating_add_us(40_000)));
         let delta = ts.wrapping_sub(expected) as i32;
         let window = (self.step * CAPACITY as u32) as i32;
-        if delta < 0 && (delta <= -window || delta % self.step as i32 != 0) {
+        if delta < window && delta % self.step as i32 != 0 {
             return false;
         }
         if delta < 0 && self.started {
-            // A late first arrival informs future playout even though we
-            // already concealed this packet. Duplicates are ignored by Timing.
-            self.observe(seq, ts, arrival);
-            return false;
-        }
-        if delta >= window {
-            // Re-anchor after DTX or a sender timestamp discontinuity.
-            self.packets.clear();
-            self.next = Some((
-                ts,
-                arrival.saturating_add_us(u64::from(self.target_ms()) * 1000),
-            ));
-            self.started = false;
-            self.plc.reset();
+            let advances = self.timing.previous.is_some_and(|(old, stamp, at)| {
+                (seq.wrapping_sub(old) as i16) > 0
+                    && (ts.wrapping_sub(stamp) as i32) > 0
+                    && arrival >= at
+            });
+            if !advances {
+                self.late_run = 0;
+                return false;
+            }
+            // A single reordered packet cannot rewind playout. Require a
+            // stream progressing in both RTP domains while we are concealing.
+            if self.plc.missing > 0 {
+                self.late_run += 1;
+            }
+            if self.late_run < REBASE_AFTER {
+                self.observe(seq, ts, arrival);
+                return false;
+            }
+            self.reanchor(ts, arrival);
+        } else if delta >= window {
+            self.reanchor(ts, arrival);
         } else if delta < 0 {
+            if delta <= -window {
+                return false;
+            }
+            self.cursor += i64::from(delta / self.step as i32);
             self.next = Some((ts, due));
-            self.packets
-                .retain(|&k, _| k.wrapping_sub(ts) < window as u32);
+            for slot in &mut self.packets {
+                if slot
+                    .index
+                    .is_some_and(|index| index >= self.cursor + CAPACITY as i64)
+                {
+                    slot.reset(None);
+                }
+            }
         } else {
             self.next = Some((expected, due));
         }
+        self.late_run = 0;
         if !self.insert(b, true) {
             return false;
         }
         self.observe(seq, ts, arrival);
         true
+    }
+    fn reanchor(&mut self, ts: u32, arrival: Tick) {
+        for slot in &mut self.packets {
+            slot.reset(None);
+        }
+        self.plc.reset();
+        self.timing = Timing::default();
+        // During rebuffering, retain the post-start guard against old packets.
+        self.cursor = 0;
+        self.next = Some((
+            ts,
+            arrival.saturating_add_us(u64::from(self.target_ms()) * 1000),
+        ));
     }
     fn observe(&mut self, seq: u16, ts: u32, arrival: Tick) {
         let before = self.target_ms();
@@ -199,19 +256,23 @@ impl JitterBuffer {
         if !offset.is_multiple_of(self.step) || offset / self.step >= CAPACITY as u32 {
             return false;
         }
-        let slot = self.packets.entry(b.timestamp).or_default();
+        // Subtract before dividing, even across u32 wrap. A generation
+        // tag prevents stale data aliasing after 32 frames.
+        let index = self.cursor + i64::from(offset / self.step);
+        let slot = &mut self.packets[index as usize % CAPACITY];
+        if slot.index != Some(index) {
+            slot.reset(Some(index))
+        }
         let destination = if primary {
             &mut slot.primary
         } else {
             &mut slot.red
         };
-        if destination.is_some() {
+        if !destination.data.is_empty() {
             return false;
         }
-        *destination = Some(Packet {
-            pt: b.pt,
-            data: b.payload.to_vec(),
-        });
+        destination.pt = b.pt;
+        destination.data.extend_from_slice(b.payload);
         true
     }
     /// Render exactly one 20 ms frame when due. A None result leaves output
@@ -229,16 +290,19 @@ impl JitterBuffer {
         self.started = true;
         let next = ts.wrapping_add(self.step);
         self.next = Some((next, due.saturating_add_us(FRAME_US)));
-        let slot = self.packets.remove(&ts).unwrap_or_default();
-        let fec = self.packets.get(&next).and_then(|p| p.primary.as_ref());
+        let index = self.cursor;
+        self.cursor += 1;
+        let slot = &self.packets[index as usize % CAPACITY];
+        let fec = self.packets[self.cursor as usize % CAPACITY].packet(self.cursor, true);
         for (mode, timestamp, packet) in [
-            (Recovery::Primary, ts, slot.primary.as_ref()),
-            (Recovery::Red, ts, slot.red.as_ref()),
+            (Recovery::Primary, ts, slot.packet(index, true)),
+            (Recovery::Red, ts, slot.packet(index, false)),
             (Recovery::Fec, next, fec),
         ] {
             if packet
                 .is_some_and(|p| decoder.decode(p.block(timestamp), mode == Recovery::Fec, out))
             {
+                self.late_run = 0;
                 self.plc.accept(out);
                 return Some(mode);
             }
@@ -361,6 +425,91 @@ mod tests {
     fn play(j: &mut JitterBuffer, fec: bool) -> Recovery {
         j.render(j.deadline().unwrap(), &mut Decode(fec), &mut [0.; 320])
             .unwrap()
+    }
+    #[test]
+    fn sustained_200ms_delay_reanchors_instead_of_infinite_plc() {
+        let mut j = JitterBuffer::new(8000, 16000);
+        j.push(0, Tick::ZERO, b(0));
+        let mut delivered = 0;
+        let mut dropped = 0;
+        for i in 1..=256u16 {
+            let arrival = Tick::from_millis(u64::from(i) * 20 + 200);
+            while j.deadline().unwrap() <= arrival {
+                if play(&mut j, false) == Recovery::Primary {
+                    delivered += 1
+                }
+            }
+            if !j.push(i, arrival, b(u32::from(i) * 160)) {
+                dropped += 1
+            }
+        }
+        assert!(delivered > 240 && dropped < 10);
+        assert_eq!(j.target_ms(), 40);
+        assert_eq!(play(&mut j, false), Recovery::Primary);
+    }
+    #[test]
+    fn reordered_packet_cannot_rewind_a_fresh_anchor() {
+        let mut j = JitterBuffer::new(8000, 16000);
+        j.push(0, Tick::ZERO, b(0));
+        for _ in 0..12 {
+            play(&mut j, false);
+        }
+        for i in 1..=5u16 {
+            j.push(
+                i,
+                Tick::from_millis(300 + 20 * u64::from(i)),
+                b(160 * u32::from(i)),
+            );
+        }
+        let anchor = j.next;
+        assert_eq!(anchor.unwrap().0, 800);
+        assert!(!j.push(3, Tick::from_millis(401), b(480)));
+        assert_eq!(j.next, anchor);
+    }
+    #[test]
+    fn repeated_old_packets_do_not_rewind_the_clock() {
+        let mut j = JitterBuffer::new(8000, 16000);
+        j.push(10, Tick::ZERO, b(1600));
+        for _ in 0..10 {
+            play(&mut j, false);
+        }
+        let start = j.next.unwrap().0;
+        for i in 0..10 {
+            assert!(!j.push(11, Tick(250000 + i), b(1760)));
+        }
+        assert_eq!(j.next.unwrap().0, start);
+        assert!(j.started);
+    }
+    #[test]
+    fn ring_reuses_primary_and_red_across_timestamp_wrap_and_multiple_laps() {
+        let mut j = JitterBuffer::new(48000, 16000);
+        let storage = j
+            .packets
+            .each_ref()
+            .map(|slot| (slot.primary.data.as_ptr(), slot.red.data.as_ptr()));
+        let mut ts = u32::MAX - 1234;
+        j.push(65534, Tick::ZERO, b(ts));
+        for i in 1..=128u32 {
+            let next = ts.wrapping_add(960);
+            let red = crate::red_uplink::pack(b(next), &[b(ts)]).unwrap();
+            j.push_red(
+                65534u16.wrapping_add(i as u16),
+                next,
+                Tick(u64::from(i) * 20000),
+                &red,
+            )
+            .unwrap();
+            assert_eq!(play(&mut j, true), Recovery::Primary);
+            ts = next;
+        }
+        assert_eq!(play(&mut j, true), Recovery::Primary);
+        assert_eq!(play(&mut j, true), Recovery::Plc);
+        assert_eq!(
+            storage,
+            j.packets
+                .each_ref()
+                .map(|slot| (slot.primary.data.as_ptr(), slot.red.data.as_ptr()))
+        );
     }
     #[test]
     fn g722_prebuffer_and_reorder() {

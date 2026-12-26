@@ -10,7 +10,7 @@ pub mod whisper;
 pub use jitter::JitterBuffer;
 pub use quality::NetworkQuality;
 pub use red_uplink::RedUplinkController;
-pub use whisper::WhisperUplinkController;
+pub use whisper::{WhisperRequestId, WhisperUplinkController};
 
 /// Leaves space for RTP extensions, RTX, SRTP, UDP and IPv6 on a 1280-byte path.
 pub const MAX_PAYLOAD: usize = 1140;
