@@ -940,7 +940,11 @@ impl Loopback {
     async fn receive(&mut self, buf: &mut [u8]) -> usize {
         use tokio::io::AsyncReadExt;
         match self {
-            Self::Udp(s) => s.recv(buf).await.unwrap(),
+            Self::Udp(s) => {
+                let (n, from) = s.recv_from(buf).await.unwrap();
+                assert_eq!(from, s.peer_addr().unwrap());
+                n
+            }
             Self::Tcp(s) => {
                 let n = s.read_u16().await.unwrap() as usize;
                 s.read_exact(&mut buf[..n]).await.unwrap();
@@ -1005,6 +1009,54 @@ async fn multi_srtp(
     proto: Protocol,
     server_active: bool,
 ) -> Duration {
+    // Simulate port-preserving DNAT only for the public documentation address.
+    let dial = if ip == std::net::Ipv4Addr::new(198, 51, 100, 10) {
+        address(0).ip()
+    } else {
+        ip
+    };
+    exchange_srtp(cfg, ip, proto, server_active, dial, dial).await
+}
+
+pub(crate) fn second_local_ip() -> std::net::IpAddr {
+    // UDP connect selects a local route without sending any packets.
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    if socket.connect("192.0.2.1:9").is_ok() {
+        let ip = socket.local_addr().unwrap().ip();
+        if !ip.is_loopback() && !ip.is_unspecified() && std::net::UdpSocket::bind((ip, 0)).is_ok() {
+            return ip;
+        }
+    }
+    std::net::Ipv6Addr::LOCALHOST.into()
+}
+
+#[tokio::test]
+async fn connected_udp_client_receives_srtp_from_the_probed_interface() {
+    let a = address(0).ip();
+    let b = second_local_ip();
+    let cfg = MuxConfig {
+        advertised_ips: vec![a, b],
+        ..multi_config(false)
+    };
+    for (target, other) in [(a, b), (b, a)] {
+        let client = if target.is_ipv4() == other.is_ipv4() {
+            other
+        } else {
+            target
+        };
+        eprintln!("connected UDP {client} -> {target}");
+        exchange_srtp(cfg.clone(), target, Protocol::Udp, false, target, client).await;
+    }
+}
+
+async fn exchange_srtp(
+    cfg: MuxConfig,
+    ip: std::net::IpAddr,
+    proto: Protocol,
+    server_active: bool,
+    dial_ip: std::net::IpAddr,
+    client_ip: std::net::IpAddr,
+) -> Duration {
     let room = RoomKey::new(1, 1);
     let key = PeerKey::new(2, 1);
     let mux = Mux::bind_config_with(cfg.clone(), |index| {
@@ -1042,15 +1094,9 @@ async fn multi_srtp(
             mux.tcp_port()
         },
     );
-    // Simulate port-preserving DNAT when only the public IP is advertised.
-    // str0m sees the public candidate while all socket I/O stays on loopback.
-    let dial = if ip.is_loopback() {
-        remote
-    } else {
-        address(remote.port())
-    };
+    let dial = SocketAddr::new(dial_ip, remote.port());
     let (mut link, local) = if proto == Protocol::Udp {
-        let socket = UdpSocket::bind((dial.ip(), 0)).await.unwrap();
+        let socket = UdpSocket::bind((client_ip, 0)).await.unwrap();
         socket.connect(dial).await.unwrap();
         let addr = socket.local_addr().unwrap();
         client.add_host(addr, false).unwrap();
@@ -1081,7 +1127,7 @@ async fn multi_srtp(
         .unwrap()
         .unwrap();
     assert_candidates(&answer, &mux);
-    // Exercise only the selected local route. No probe leaves loopback.
+    // Exercise only the selected local route. No probe leaves the host.
     let mut answer = answer
         .lines()
         .filter(|line| {
@@ -1170,6 +1216,17 @@ async fn mixed_family_bidirectional_srtp_on_both_protocols() {
             multi_srtp(multi_config(true), ip, proto, false).await;
         }
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mixed_local_and_dnat_udp_use_distinct_sockets_on_one_port() {
+    let lan = second_local_ip();
+    let mut cfg = multi_config(false);
+    let public = cfg.advertised_ips[0];
+    cfg.advertised_ips[1] = lan;
+    // A loopback packet to the unadvertised interface simulates DNAT.
+    multi_srtp(cfg, public, Protocol::Udp, false).await;
 }
 
 #[tokio::test]

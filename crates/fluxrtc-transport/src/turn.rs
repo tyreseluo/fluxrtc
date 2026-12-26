@@ -2,7 +2,8 @@
 //! server so expired REST credentials, nonces and permissions die together.
 use crate::{
     invalid,
-    mux::{bind_socket, local_ip, normalize_ips, normalized, wildcard, wire},
+    mux::{local_ip, normalize_ips, normalized, wildcard},
+    udp::UdpSockets,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use fluxrtc_proto::IceServerConfig;
@@ -67,12 +68,14 @@ impl TurnService {
         {
             return Err(invalid("invalid TURN configuration"));
         }
-        let socket = UdpSocket::from_std(
-            bind_socket((ip, cfg.stun_turn_port).into(), socket2::Type::DGRAM)?.into(),
-        )?;
-        cfg.stun_turn_port = socket.local_addr()?.port();
+        let sockets = if ip.is_unspecified() {
+            UdpSockets::bind(&cfg.advertised_ips, cfg.stun_turn_port)?
+        } else {
+            UdpSockets::single((ip, cfg.stun_turn_port).into())?
+        };
+        cfg.stun_turn_port = sockets.port;
         let config = Arc::new(cfg);
-        let task = tokio::spawn(run(socket, config.clone(), ip.is_ipv6()));
+        let task = tokio::spawn(run(sockets, config.clone()));
         Ok(Self { config, task })
     }
     pub fn credentials(&self, peer_id: &str, ttl_secs: u64) -> IceServerConfig {
@@ -122,10 +125,10 @@ pub fn generate_turn_credentials(
 
 const REALM: &str = "fluxrtc";
 
-async fn run(socket: UdpSocket, cfg: Arc<TurnConfig>, dual: bool) {
-    let socket = Arc::new(socket);
+async fn run(sockets: UdpSockets, cfg: Arc<TurnConfig>) {
+    let mut cursor = 0;
     let mut sessions = JoinSet::new();
-    let mut clients = HashMap::<SocketAddr, mpsc::Sender<Vec<u8>>>::new();
+    let mut clients = HashMap::<(SocketAddr, SocketAddr), mpsc::Sender<Vec<u8>>>::new();
     let mut buf = vec![0; 65536];
     let mut bindings = HashMap::new();
     let start = Instant::now();
@@ -134,21 +137,31 @@ async fn run(socket: UdpSocket, cfg: Arc<TurnConfig>, dual: bool) {
             Some(Ok(addr)) = sessions.join_next(), if !sessions.is_empty() => {
                 clients.remove(&addr);
             }
-            Ok((len, src)) = socket.recv_from(&mut buf) => {
-                let src = normalized(src);
+            result = sockets.readable(&mut cursor) => {
+                let Ok(endpoint) = result else { return };
+                let Ok((len, src, local)) = sockets.recv(endpoint, &mut buf) else { continue };
+                let socket = &endpoint.socket;
+                let key = (local, src);
+                // Explicitly bound control sockets may sit behind a public IP.
+                let ip = if cfg.advertised_ips.contains(&local.ip()) {
+                    local.ip()
+                } else if let Some(mapped) = local_ip(&cfg.advertised_ips, src.ip()) {
+                    mapped
+                } else {
+                    continue;
+                };
                 let bytes = &buf[..len];
                 if bytes.starts_with(&[0, 1]) {
-                    let Some(ip) = local_ip(&cfg.advertised_ips, src.ip()) else { continue };
                     let binding = bindings.entry(ip).or_insert_with(|| {
                         TurnServer::new(Udp, (ip, cfg.stun_turn_port).into(), REALM.into())
                     });
                     let tx = Transmit::new(bytes, Udp, src, binding.listen_address());
                     if let Some(reply) = binding.recv(tx, TurnTime::ZERO + start.elapsed()) {
-                        let _ = socket.send_to(&reply.build().data, wire(src, dual)).await;
+                        let _ = socket.send_to(&reply.build().data, src).await;
                     }
                     continue;
                 }
-                if let Some(tx) = clients.get(&src) {
+                if let Some(tx) = clients.get(&key) {
                     if let Ok(permit) = tx.try_reserve() {
                         permit.send(bytes.to_vec());
                     } else {
@@ -156,15 +169,14 @@ async fn run(socket: UdpSocket, cfg: Arc<TurnConfig>, dual: bool) {
                     }
                 } else if sessions.len() < 1024 && bytes.starts_with(&[0, 3])
                     && Message::from_bytes(bytes).is_ok() {
-                    let Some(ip) = local_ip(&cfg.advertised_ips, src.ip()) else { continue };
                     let (tx, rx) = mpsc::channel(256);
                     let _ = tx.try_send(bytes.to_vec());
-                    clients.insert(src, tx);
+                    clients.insert(key, tx);
                     let socket = socket.clone();
                     let cfg = cfg.clone();
                     sessions.spawn(async move {
-                        session(socket, cfg, src, rx, ip, dual).await;
-                        src
+                        session(socket, cfg, src, rx, ip).await;
+                        key
                     });
                 }
             }
@@ -193,9 +205,13 @@ impl Relay {
         } else {
             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
         };
-        let socket = UdpSocket::bind((any, 0))
-            .await
-            .map_err(|_| SocketAllocateError::InsufficientCapacity)?;
+        let socket = match UdpSocket::bind((ip, 0)).await {
+            Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {
+                UdpSocket::bind((any, 0)).await
+            }
+            result => result,
+        }
+        .map_err(|_| SocketAllocateError::InsufficientCapacity)?;
         let port = socket
             .local_addr()
             .map_err(|_| SocketAllocateError::InsufficientCapacity)?
@@ -228,7 +244,6 @@ async fn session(
     client: SocketAddr,
     mut rx: mpsc::Receiver<Vec<u8>>,
     ip: IpAddr,
-    dual: bool,
 ) {
     let local = SocketAddr::new(ip, cfg.stun_turn_port);
     let mut server = TurnServer::new(Udp, local, REALM.into());
@@ -266,7 +281,7 @@ async fn session(
             .map(|tx| tx.build())
         {
             if tx.from == local && tx.to == client {
-                let _ = control.send_to(&tx.data, wire(client, dual)).await;
+                let _ = control.send_to(&tx.data, client).await;
             } else if let Some(r) = &relay {
                 // This embedded relay only serves the SFU. Even an authenticated
                 // guest cannot use it to reach another port or an internal host.
@@ -333,7 +348,7 @@ async fn session(
         }
         while let Some(tx) = server.poll_transmit(now) {
             if tx.to == client && tx.from == local {
-                let _ = control.send_to(&tx.data, wire(client, dual)).await;
+                let _ = control.send_to(&tx.data, client).await;
             }
         }
     }
@@ -400,6 +415,35 @@ mod tests {
     }
 
     async fn round_trip(mux: &crate::Mux, service: &TurnService, ip: IpAddr, slot: u32) {
+        round_trip_from(mux, service, ip, slot, (ip, 0).into()).await;
+    }
+
+    #[tokio::test]
+    async fn turn_allocations_are_separate_on_two_local_interfaces() {
+        let a = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let b = crate::tests::second_local_ip();
+        let cfg = crate::MuxConfig {
+            advertised_ips: vec![a, b],
+            ..crate::tests::multi_config(false)
+        };
+        let mux = crate::Mux::bind_config(cfg, |_, _, _, _| {}).await.unwrap();
+        let service = mux.turn(0, config().turn_secret).await.unwrap();
+        // Reuse the client address while the original allocation is still live.
+        let first = round_trip_from(&mux, &service, a, 1, (a, 0).into()).await;
+        let second = if b.is_ipv4() { first } else { (b, 0).into() };
+        assert_eq!(
+            round_trip_from(&mux, &service, b, 2, second).await.ip(),
+            second.ip()
+        );
+    }
+
+    async fn round_trip_from(
+        mux: &crate::Mux,
+        service: &TurnService,
+        ip: IpAddr,
+        slot: u32,
+        client: SocketAddr,
+    ) -> SocketAddr {
         use crate::tests::{check, peer};
         use fluxrtc_proto::{PeerKey, RoomKey};
         use str0m::{
@@ -423,7 +467,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let binding = check(&offer, &answer, true, true);
-        let socket = UdpSocket::bind((ip, 0)).await.unwrap();
+        let socket = UdpSocket::bind(client).await.unwrap();
         socket.connect((ip, service.port())).await.unwrap();
         let mut buf = [0; 2048];
         let probe = Message::builder_request(BINDING, MessageWriteVec::new()).finish();
@@ -544,5 +588,6 @@ mod tests {
         })
         .await
         .is_err());
+        socket.local_addr().unwrap()
     }
 }

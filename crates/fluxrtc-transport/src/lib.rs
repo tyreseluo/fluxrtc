@@ -1,8 +1,8 @@
 //! Room-sharded ICE-lite WebRTC transport. The application owns policy and
 //! assigns unique generational peer slots within a shard.
 //!
-//! [Mux::bind_config] and [Mux::bind_config_with] listen on wildcard sockets
-//! while advertising one or more ICE addresses. Forward UDP and passive TCP
+//! [Mux::bind_config] and [Mux::bind_config_with] bind each local UDP address
+//! and use wildcard fallback for DNAT. Forward UDP and passive TCP
 //! ports unchanged through any NAT. [Mux::bind] and [Mux::bind_with] retain
 //! their single-interface, shared-port behavior.
 //!
@@ -31,6 +31,7 @@ mod scheduler;
 pub mod spsc;
 pub mod timers;
 pub mod turn;
+mod udp;
 pub use arena::{PacketArena, PacketLease};
 pub use mux::{Mux, MuxConfig, Shard};
 pub use peer::{Binding, Inbound, Network, Peer, PeerEvent, SequenceMapper};
