@@ -4,8 +4,9 @@
 //! Use [Mux::bind_with] to construct an independent router per worker. Use
 //! [Mux::call] for signaling, [Shard::join] to allocate a peer and
 //! [Shard::with_peer] to apply an offer/answer. After each negotiation, call
-//! [Peer::bind] for the active output slots. Publish the returned primary PT
-//! and SSRC in the router's ForwardEdge. RED is negotiated independently on
+//! [Peer::preview_binding_for] with the publisher codec. Pass the primary
+//! `pt` and `ssrc` as `dst_pt` and `dst_ssrc` to `Router::subscribe`, then
+//! call [Peer::bind] with the minted key. RED is negotiated independently on
 //! each leg. The router always sees primary payloads.
 //!
 //! On [PeerEvent::Media], borrow the inbound payload for IngressPacketRef and

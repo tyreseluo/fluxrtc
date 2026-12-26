@@ -60,7 +60,7 @@ impl SequenceMapper {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding {
     pub ssrc: u32,
     pub pt: u8,
@@ -195,6 +195,8 @@ pub struct Peer {
     receipt: Option<(u32, u16, SendOutcome)>,
     // Keep sequence continuity when the same SSRC survives renegotiation.
     saved: HashMap<u32, SequenceMapper>,
+    // str0m resets send queues per MID, including all associated RIDs.
+    pending_tx_flush: HashSet<Mid>,
     events: VecDeque<PeerEvent>,
     queue: SendQueue,
     deadline: Instant,
@@ -222,6 +224,7 @@ impl Peer {
             .set_crypto_provider(Arc::new(provider))
             .set_ice_lite(ice_lite)
             .set_rtp_mode(true)
+            .enable_raw_packets(cfg!(test))
             .enable_bwe(Some(Bitrate::kbps(1500)))
             .set_stats_interval(Some(second))
             .set_rtcp_report_interval_audio(second)
@@ -246,6 +249,7 @@ impl Peer {
             negotiated: Vec::new(),
             receipt: None,
             saved: HashMap::new(),
+            pending_tx_flush: HashSet::new(),
             events: VecDeque::new(),
             queue: SendQueue::default(),
             deadline: now,
@@ -347,6 +351,17 @@ impl Peer {
         self.offered = signaled_ssrcs(&sdp);
         Ok((mid, sdp))
     }
+    #[cfg(test)]
+    pub(crate) fn direction_offer(&mut self, mid: Mid, dir: Direction) -> String {
+        let mut edit = self.rtc.sdp_api();
+        edit.set_direction(mid, dir);
+        let (offer, pending) = edit.apply().unwrap();
+        self.drain(Instant::now(), None).unwrap();
+        self.pending = Some(pending);
+        let sdp = offer.to_sdp_string();
+        self.offered = signaled_ssrcs(&sdp);
+        sdp
+    }
     pub fn answer(&mut self, sdp: &str) -> io::Result<String> {
         if self.pending.is_some() {
             return Err(invalid("pending offer"));
@@ -405,6 +420,8 @@ impl Peer {
         for i in 0..self.outputs.len() {
             self.unbind_slot(i as u16)?;
         }
+        self.pending_tx_flush
+            .retain(|&mid| self.rtc.media(mid).is_some_and(|m| !m.stopped()));
         self.saved
             .retain(|ssrc, _| self.rtc.direct_api().stream_tx(&(*ssrc).into()).is_some());
         self.audio_pt.fill(false);
@@ -423,29 +440,46 @@ impl Peer {
         self.drain(Instant::now(), None).map(|_| ())
     }
 
-    /// Bind after each completed negotiation. Only this cold path scans by MID.
-    pub fn bind(
+    /// Inspect the remote's first supported codec without allocating a slot
+    /// or changing grants. The mutable borrow is required by str0m's lookup.
+    /// For a known publisher codec, use [Self::preview_binding_for].
+    pub fn preview_binding(&mut self, mid: Mid, rid: Option<Rid>) -> io::Result<Binding> {
+        self.resolve_binding(mid, rid, None).map(|(b, _)| b)
+    }
+
+    /// Obtain the destination PT and SSRC for Router::subscribe. Call
+    /// [Self::bind] with the returned key, and preview again after any SDP change.
+    pub fn preview_binding_for(
         &mut self,
-        key: DownlinkKey,
         mid: Mid,
         rid: Option<Rid>,
         codec: CodecKind,
-        scope: ScopeEpoch,
     ) -> io::Result<Binding> {
-        if key.peer != self.key {
-            return Err(invalid("wrong owner"));
-        }
+        self.resolve_binding(mid, rid, Some(codec)).map(|(b, _)| b)
+    }
+
+    fn resolve_binding(
+        &mut self,
+        mid: Mid,
+        rid: Option<Rid>,
+        codec: Option<CodecKind>,
+    ) -> io::Result<(Binding, Option<u32>)> {
         let media = self
             .rtc
             .media(mid)
             .filter(|m| !m.disabled() && m.direction().is_sending())
             .ok_or_else(|| invalid("inactive media"))?;
-        let params = self
-            .rtc
-            .codec_config()
-            .params()
+        let codecs = self.rtc.codec_config().params();
+        let params = media
+            .remote_pts()
             .iter()
-            .find(|p| kind(p.spec().codec) == Some(codec) && media.remote_pts().contains(&p.pt()))
+            .find_map(|&pt| {
+                codecs.iter().find(|p| {
+                    p.pt() == pt
+                        && kind(p.spec().codec)
+                            .is_some_and(|k| codec.is_none_or(|wanted| wanted == k))
+                })
+            })
             .ok_or_else(|| invalid("codec not negotiated"))?;
         let ext = media.remote_extmap();
         let mut binding = Binding {
@@ -460,10 +494,28 @@ impl Peer {
             .rtc
             .direct_api()
             .stream_tx_by_mid(mid, rid)
+            .filter(|tx| tx.rid() == rid)
             .map(|tx| (*tx.ssrc(), tx.rtx().map(|r| *r)));
         self.drain(Instant::now(), None)?;
         let (ssrc, rtx) = ids.ok_or_else(|| invalid("no negotiated SSRC"))?;
         binding.ssrc = ssrc;
+        Ok((binding, rtx))
+    }
+
+    /// Bind after subscription using the same codec and negotiation as the preview.
+    pub fn bind(
+        &mut self,
+        key: DownlinkKey,
+        mid: Mid,
+        rid: Option<Rid>,
+        codec: CodecKind,
+        scope: ScopeEpoch,
+    ) -> io::Result<Binding> {
+        if key.peer != self.key {
+            return Err(invalid("wrong owner"));
+        }
+        let (binding, rtx) = self.resolve_binding(mid, rid, Some(codec))?;
+        let ssrc = binding.ssrc;
         if self
             .outputs
             .iter()
@@ -473,6 +525,11 @@ impl Peer {
             return Err(invalid("SSRC already bound"));
         }
         self.unbind_slot(key.out_idx)?;
+        // Remote SDP can pause a sender without resetting its RTX cache.
+        // Flush before publishing either the primary or RTX grant.
+        if self.pending_tx_flush.contains(&mid) {
+            self.flush_tx(mid)?;
+        }
         let seq = self.saved.remove(&ssrc).unwrap_or_default();
         self.clocks.insert(mid, codec.clock_rate());
         let grant = Grant::new();
@@ -518,38 +575,49 @@ impl Peer {
         if !written {
             return Ok(());
         }
-        // In str0m 0.26 disabling send synchronously clears the MID's pacer,
-        // pending resends and RTX cache without resetting StreamTx.seq_no_rtx.
-        // Restore the original direction in the same local edit (no offer,
-        // no new change id). Never interrupt the receive half of SendRecv.
-        if let Some(dir) = self
+        self.pending_tx_flush.insert(d.mid);
+        if self
             .rtc
             .media(d.mid)
+            .is_some_and(|m| m.direction().is_sending())
+        {
+            self.flush_tx(d.mid)?;
+        }
+        Ok(())
+    }
+
+    fn flush_tx(&mut self, mid: Mid) -> io::Result<()> {
+        let dir = self
+            .rtc
+            .media(mid)
             .map(|m| m.direction())
             .filter(|dir| dir.is_sending())
+            .ok_or_else(|| invalid("inactive media"))?;
+        // Disabling send in str0m 0.26 synchronously clears the MID's pacer,
+        // pending resends and RTX history but preserves StreamTx.seq_no_rtx.
+        // Restore the direction in the same local edit without pausing RX.
+        let paused = if dir.is_receiving() {
+            Direction::RecvOnly
+        } else {
+            Direction::Inactive
+        };
         {
-            let paused = if dir.is_receiving() {
-                Direction::RecvOnly
-            } else {
-                Direction::Inactive
-            };
-            {
-                let mut edit = self.rtc.sdp_api();
-                edit.set_direction(d.mid, paused);
-                edit.set_direction(d.mid, dir);
-            }
-            let before = self.events.len();
-            self.drain(Instant::now(), None)?;
-            // Suppress only the no-op MediaChanged generated by the local edit.
-            if let Some(offset) = self.events.iter().skip(before).position(|event| {
-                let PeerEvent::Rtc(e) = event else {
-                    return false;
-                };
-                matches!(e.as_ref(), Event::MediaChanged(m) if m.mid == d.mid && m.direction == dir)
-            }) {
-                self.events.remove(before + offset);
-            }
+            let mut edit = self.rtc.sdp_api();
+            edit.set_direction(mid, paused);
+            edit.set_direction(mid, dir);
         }
+        let before = self.events.len();
+        self.drain(Instant::now(), None)?;
+        // Suppress only the no-op MediaChanged generated by the local edit.
+        if let Some(offset) = self.events.iter().skip(before).position(|event| {
+            let PeerEvent::Rtc(e) = event else {
+                return false;
+            };
+            matches!(e.as_ref(), Event::MediaChanged(m) if m.mid == mid && m.direction == dir)
+        }) {
+            self.events.remove(before + offset);
+        }
+        self.pending_tx_flush.remove(&mid);
         Ok(())
     }
     pub fn unbind(&mut self, key: DownlinkKey) {

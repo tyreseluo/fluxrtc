@@ -588,10 +588,40 @@ fn video_frame(n: u8) -> [u8; 22] {
     ]
 }
 
+fn send_video(a: &mut Peer, e: &ForwardEdge, rewrite: PacketRewrite, n: u8) {
+    let packet = IngressPacketRef {
+        room: RoomKey::new(0, 1),
+        publisher: PeerKey::new(4, 1),
+        track: TrackKey::new(2, 1),
+        kind: MediaKind::Camera,
+        codec: CodecKind::H264,
+        layer: None,
+        scope: &VoiceScope::Public,
+        scope_epoch: e.scope_epoch,
+        header: RtpHeaderMeta {
+            pt: e.dst_pt,
+            seq_no: n.into(),
+            rtp_timestamp: u32::from(n) * 3000,
+            marker: true,
+            ..Default::default()
+        },
+        video_meta: None,
+        payload: &video_frame(n),
+        arrival: Tick::ZERO,
+    };
+    assert_eq!(a.try_send(e, &packet, rewrite), SendOutcome::Queued);
+}
+
 // Drop one encrypted primary and drive both peers, including RTCP. A repair
 // counts only if the receiver authenticates it and restores the original RTP.
-fn recover_video_loss(a: &mut Peer, b: &mut Peer, mid: Mid, rtx: u32, base: u8) -> u16 {
-    let (e, rewrite, _) = codec_edge(a, mid, CodecKind::H264);
+fn recover_video_loss(
+    a: &mut Peer,
+    b: &mut Peer,
+    e: ForwardEdge,
+    rewrite: PacketRewrite,
+    rtx: u32,
+    base: u8,
+) -> u16 {
     let lost = base + 9;
     let mut dropped = false;
     let mut repair = None;
@@ -602,27 +632,7 @@ fn recover_video_loss(a: &mut Peer, b: &mut Peer, mid: Mid, rtx: u32, base: u8) 
         if sent < 12 {
             sent += 1;
             let n = base + sent;
-            let packet = IngressPacketRef {
-                room: RoomKey::new(0, 1),
-                publisher: PeerKey::new(4, 1),
-                track: TrackKey::new(2, 1),
-                kind: MediaKind::Camera,
-                codec: CodecKind::H264,
-                layer: None,
-                scope: &VoiceScope::Public,
-                scope_epoch: ScopeEpoch(2),
-                header: RtpHeaderMeta {
-                    pt: e.dst_pt,
-                    seq_no: n.into(),
-                    rtp_timestamp: u32::from(n) * 3000,
-                    marker: true,
-                    ..Default::default()
-                },
-                video_meta: None,
-                payload: &video_frame(n),
-                arrival: Tick::ZERO,
-            };
-            assert_eq!(a.try_send(&e, &packet, rewrite), SendOutcome::Queued);
+            send_video(a, &e, rewrite, n);
         }
         let now = Instant::now();
         if a.deadline() <= now {
@@ -678,7 +688,8 @@ fn encrypted_nack_rtx_continues_after_unbind_and_two_renegotiations() {
         .parse()
         .unwrap();
     a.accept(&b.answer(&offer).unwrap()).unwrap();
-    let first = recover_video_loss(&mut a, &mut b, video, rtx, 0);
+    let (e, r, _) = codec_edge(&mut a, video, CodecKind::H264);
+    let first = recover_video_loss(&mut a, &mut b, e, r, rtx, 0);
     a.unbind(DownlinkKey::new(a.key(), 0, 1));
     for name in ["mic2", "mic3"] {
         let (_, offer) = a
@@ -686,11 +697,185 @@ fn encrypted_nack_rtx_continues_after_unbind_and_two_renegotiations() {
             .unwrap();
         a.accept(&b.answer(&offer).unwrap()).unwrap();
     }
-    let second = recover_video_loss(&mut a, &mut b, video, rtx, 12);
+    let (e, r, _) = codec_edge(&mut a, video, CodecKind::H264);
+    let second = recover_video_loss(&mut a, &mut b, e, r, rtx, 12);
     // Pacer padding shares the RTX sequence space, including probes discarded
     // while the slot was unbound. Both repairs must be close and forward.
     assert!(
         (1..=64).contains(&second.wrapping_sub(first)),
         "{first} -> {second}"
     );
+}
+
+fn saw_nack(peer: &mut Peer, ssrc: u32, seq: u16, tx: bool) -> bool {
+    use str0m::rtp::{rtcp::Rtcp, RawPacket};
+    while let Some(event) = peer.event() {
+        let PeerEvent::Rtc(event) = event else {
+            continue;
+        };
+        let Some(packet) = event.as_raw_packet() else {
+            continue;
+        };
+        let nack = match (tx, packet) {
+            (true, RawPacket::RtcpTx(Rtcp::Nack(n)))
+            | (false, RawPacket::RtcpRx(Rtcp::Nack(n))) => n,
+            _ => continue,
+        };
+        if *nack.ssrc == ssrc && nack.reports.iter().any(|r| r.pid == seq) {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn sendrecv_pause_rejects_pre_pause_nack_and_preserves_new_rtx() {
+    let (mut a, mut b, _) = connected_pair(false);
+    let (video, offer) = a
+        .offer(Kind::Video, Direction::SendRecv, "camera".into())
+        .unwrap();
+    let rtx = attr(&offer, "a=ssrc-group:FID ")
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    a.accept(&b.answer(&offer).unwrap()).unwrap();
+    let (mut e, mut rewrite, _) = codec_edge(&mut a, video, CodecKind::H264);
+    let first = recover_video_loss(&mut a, &mut b, e, rewrite, rtx, 0);
+
+    // Deliver 14 without 13, delaying the actual SRTCP feedback until after
+    // the change of direction and authorization. No synthetic NACK injection.
+    send_video(&mut a, &e, rewrite, 13);
+    send_video(&mut a, &e, rewrite, 14);
+    let mut dropped = false;
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(2), "no NACK for 13");
+        dropped |= transfer(&mut a, &mut b, (!dropped).then_some(e.dst_pt));
+        if b.deadline() <= Instant::now() {
+            b.timeout(Instant::now()).unwrap();
+        }
+        if saw_nack(&mut b, e.dst_ssrc, 13, true) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(dropped);
+    let mut held = Vec::new();
+    while let Some(packet) = b.transmit(Instant::now()) {
+        held.push(packet);
+    }
+    for dir in [Direction::SendOnly, Direction::SendRecv] {
+        let offer = b.direction_offer(video, dir);
+        let answer = a.answer(&offer).unwrap();
+        b.accept(&answer).unwrap();
+        if dir == Direction::SendOnly {
+            assert!(a.preview_binding(video, None).is_err());
+            assert!(a
+                .bind(e.downlink, video, None, CodecKind::H264, e.scope_epoch)
+                .is_err());
+        }
+    }
+    e.downlink = DownlinkKey::new(a.key(), 0, 2);
+    e.scope_epoch = ScopeEpoch(3);
+    rewrite.scope_epoch = e.scope_epoch;
+    let preview = a.preview_binding_for(video, None, CodecKind::H264).unwrap();
+    let binding = a
+        .bind(e.downlink, video, None, CodecKind::H264, e.scope_epoch)
+        .unwrap();
+    assert_eq!(binding, preview);
+    assert_eq!(binding.ssrc, e.dst_ssrc);
+    for tx in held {
+        a.receive(
+            Instant::now(),
+            tx.proto,
+            tx.source,
+            tx.destination,
+            &tx.contents,
+        )
+        .unwrap();
+    }
+    assert!(saw_nack(&mut a, e.dst_ssrc, 13, false));
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(80) {
+        if a.deadline() <= Instant::now() {
+            a.timeout(Instant::now()).unwrap();
+        }
+        while let Some(tx) = a.transmit(Instant::now()) {
+            let data = &tx.contents;
+            if data.len() >= 12 && data[0] >> 6 == 2 && !(192..=223).contains(&data[1]) {
+                let id = u32::from_be_bytes(data[8..12].try_into().unwrap());
+                assert!(!(id == rtx && data[0] & 32 == 0), "stale RTX on wire");
+            }
+            b.receive(Instant::now(), tx.proto, tx.source, tx.destination, data)
+                .unwrap();
+        }
+        transfer(&mut b, &mut a, None);
+        while let Some(event) = b.event() {
+            if let PeerEvent::Media(p) = event {
+                assert_ne!(p.header.seq_no, 13, "stale repair");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let second = recover_video_loss(&mut a, &mut b, e, rewrite, rtx, 14);
+    assert!(
+        (1..=64).contains(&second.wrapping_sub(first)),
+        "{first} -> {second}"
+    );
+}
+
+#[test]
+fn preview_resolves_audio_before_subscription_and_preserves_live_grants() {
+    let (mut a, mut b, mid) = connected_pair(true);
+    let preview = a.preview_binding(mid, None).unwrap();
+    assert_eq!(
+        preview,
+        a.preview_binding_for(mid, None, CodecKind::Opus).unwrap()
+    );
+    assert!(preview.red_pt.is_some());
+    assert!(b.preview_binding(mid, None).is_err());
+    assert!(a.preview_binding_for(mid, None, CodecKind::H264).is_err());
+    assert!(a.preview_binding(mid, Some("unused".into())).is_err());
+    let (edge, r, _) = edge(&mut a, mid);
+    assert_eq!((preview.ssrc, preview.pt), (edge.dst_ssrc, edge.dst_pt));
+    assert_eq!(forward(&mut a, &edge, r, 1), SendOutcome::Queued);
+    assert_eq!(a.preview_binding(mid, None).unwrap(), preview);
+    assert_eq!(forward(&mut a, &edge, r, 2), SendOutcome::Queued);
+    transfer(&mut a, &mut b, None);
+    let mut received = vec![];
+    while let Some(event) = b.event() {
+        if let PeerEvent::Media(p) = event {
+            received.push(p.header.seq_no);
+        }
+    }
+    assert_eq!(received, [1, 2]);
+}
+
+#[test]
+fn preview_selects_codec_and_tracks_ssrc_reset() {
+    let (mut a, mut b, _) = negotiate(false);
+    let (mid, offer) = a
+        .offer(Kind::Video, Direction::SendOnly, "camera".into())
+        .unwrap();
+    assert!(a.preview_binding(mid, None).is_err());
+    a.accept(&b.answer(&offer).unwrap()).unwrap();
+    let vp8 = a.preview_binding_for(mid, None, CodecKind::Vp8).unwrap();
+    let h264 = a.preview_binding_for(mid, None, CodecKind::H264).unwrap();
+    assert_eq!(vp8.ssrc, h264.ssrc);
+    assert_ne!(vp8.pt, h264.pt);
+    assert!([vp8, h264].contains(&a.preview_binding(mid, None).unwrap()));
+    let key = DownlinkKey::new(a.key(), 3, 7);
+    assert_eq!(
+        a.bind(key, mid, None, CodecKind::H264, ScopeEpoch(1))
+            .unwrap(),
+        h264
+    );
+    let fresh = a.reset_ssrc(key, 7777, Some(7778)).unwrap();
+    assert_eq!(
+        a.preview_binding_for(mid, None, CodecKind::H264).unwrap(),
+        fresh
+    );
+    assert_eq!(fresh.ssrc, 7777);
 }
