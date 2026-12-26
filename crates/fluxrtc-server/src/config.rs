@@ -24,17 +24,33 @@ pub struct ServerConfig {
     #[arg(long, env = "FLUXRTC_WS_URL")]
     pub ws_url: Option<String>,
     #[arg(
-        long,
+        long = "advertised-ip",
+        visible_alias = "advertised-ips",
         env = "FLUXRTC_ADVERTISED_IPS",
         value_delimiter = ',',
         default_value = "127.0.0.1"
     )]
     pub advertised_ips: Vec<IpAddr>,
-    #[arg(long, env = "FLUXRTC_UDP_MUX_PORT", default_value_t = 7882)]
+    #[arg(
+        long = "udp-port",
+        visible_alias = "udp-mux-port",
+        env = "FLUXRTC_UDP_MUX_PORT",
+        default_value_t = 7882
+    )]
     pub udp_mux_port: u16,
-    #[arg(long, env = "FLUXRTC_ICE_TCP_PORT", default_value_t = 7881)]
+    #[arg(
+        long = "tcp-port",
+        visible_alias = "ice-tcp-port",
+        env = "FLUXRTC_ICE_TCP_PORT",
+        default_value_t = 7881
+    )]
     pub ice_tcp_port: u16,
-    #[arg(long, env = "FLUXRTC_STUN_TURN_PORT", default_value_t = 3478)]
+    #[arg(
+        long = "turn-port",
+        visible_alias = "stun-turn-port",
+        env = "FLUXRTC_STUN_TURN_PORT",
+        default_value_t = 3478
+    )]
     pub stun_turn_port: u16,
     #[arg(long, env="FLUXRTC_SESSION_SECRET", hide_env_values=true, hide_default_value=true, default_value="", value_parser=key_or_random)]
     pub session_secret: String,
@@ -114,6 +130,34 @@ mod tests {
     #[test]
     fn workers_must_be_positive() {
         assert!(ServerConfig::try_parse_from(["fluxrtcd", "--workers", "0"]).is_err());
+    }
+    #[test]
+    fn independent_media_ports_and_repeated_addresses() {
+        let cfg = ServerConfig::try_parse_from([
+            "fluxrtcd",
+            "--advertised-ip",
+            "192.168.2.188",
+            "--advertised-ip",
+            "100.111.75.16",
+            "--udp-port",
+            "12100",
+            "--tcp-port",
+            "12101",
+            "--turn-port",
+            "12102",
+        ])
+        .unwrap();
+        assert_eq!(
+            cfg.advertised_ips,
+            [
+                IpAddr::from([192, 168, 2, 188]),
+                IpAddr::from([100, 111, 75, 16])
+            ]
+        );
+        assert_eq!(
+            (cfg.udp_mux_port, cfg.ice_tcp_port, cfg.stun_turn_port),
+            (12100, 12101, 12102)
+        );
     }
     #[test]
     fn independent_default_keys() {

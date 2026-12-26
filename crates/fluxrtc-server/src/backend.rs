@@ -13,6 +13,11 @@ pub enum MediaEffect {
         message: FluxServerMsg,
     },
     Demand(LayerDemandNotice),
+    /// Synchronous SDP result. Invalidate even an issued, not yet activated grant.
+    RetirePrivateMid {
+        peer_id: String,
+        mid: String,
+    },
 }
 
 pub trait MediaBackend: Send + 'static {

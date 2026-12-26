@@ -1,7 +1,7 @@
 use super::{
     agent::{Agent, EdgeTap},
     sdp::{capture_offer, legs, Leg},
-    video::{self, VideoState},
+    video::VideoState,
     *,
 };
 use fluxrtc_core::SubscriptionOptions;
@@ -132,21 +132,86 @@ impl RoomMedia {
         self.reconcile(r, s);
     }
     fn drop_sources(&mut self, r: &mut Router, s: &mut Shard, key: PeerKey) {
-        self.tracks.retain(|(publisher, _), t| {
-            if *publisher != key {
-                return true;
+        let mids: Vec<_> = self
+            .tracks
+            .keys()
+            .filter_map(|(k, mid)| (*k == key).then_some(*mid))
+            .collect();
+        for mid in mids {
+            self.retire(r, s, key, mid);
+        }
+    }
+
+    fn retire(&mut self, r: &mut Router, s: &mut Shard, key: PeerKey, mid: Mid) {
+        let Some(track) = self.tracks.remove(&(key, mid)) else {
+            return;
+        };
+        if let VoiceScope::Whisper { owner_peer_id, .. } = &track.scope {
+            let _ = r.revoke_whisper_scope(track.key);
+            for ((owner, _), a) in &mut self.agents {
+                if owner == owner_peer_id {
+                    a.stop(track.epoch, self.clock.now());
+                }
             }
-            for (dst, p) in &mut self.members {
-                if let Some((_, link)) = p.outputs.remove(&t.key) {
-                    let _ = s.with_peer(*dst, |peer| {
-                        peer.unbind(link);
-                        Ok(())
+        }
+        for a in self.public_agents.values_mut() {
+            if a.public_track == Some(track.key) {
+                a.public_track = None;
+            }
+        }
+        for (dst, p) in &mut self.members {
+            if let Some((_, link)) = p.outputs.remove(&track.key) {
+                self.replay_requests.remove(&link);
+                let _ = s.with_peer(*dst, |peer| {
+                    peer.unbind(link);
+                    Ok(())
+                });
+            }
+        }
+        let _ = r.unpublish(track.key);
+    }
+
+    fn renegotiate(
+        &mut self,
+        r: &mut Router,
+        s: &mut Shard,
+        key: PeerKey,
+        negotiated: Vec<Leg>,
+    ) -> Vec<MediaEffect> {
+        let member = self.members.get_mut(&key).unwrap();
+        // Peer::renegotiated has already invalidated all transport outputs.
+        for (_, (_, link)) in member.outputs.drain() {
+            self.replay_requests.remove(&link);
+            let _ = r.unsubscribe(link, &mut Vec::new());
+        }
+        let mut effects = Vec::new();
+        let mut retired = Vec::new();
+        for old in &member.legs {
+            if !old.receiving {
+                continue;
+            }
+            let kept = negotiated.iter().any(|leg| {
+                leg.mid == old.mid
+                    && leg.receiving
+                    && leg.video == old.video
+                    && leg.codecs == old.codecs
+            });
+            if !kept {
+                retired.push(old.mid);
+                if member.reserved.contains(&*old.mid) {
+                    effects.push(MediaEffect::RetirePrivateMid {
+                        peer_id: member.id.clone(),
+                        mid: old.mid.to_string(),
                     });
                 }
             }
-            let _ = r.unpublish(t.key);
-            false
-        });
+        }
+        member.legs = negotiated;
+        for mid in retired {
+            self.retire(r, s, key, mid);
+        }
+        self.reconcile(r, s);
+        effects
     }
     pub fn reserve(&mut self, id: &str, mid: String) -> Result<()> {
         let key = self.key(id)?;
@@ -427,28 +492,40 @@ impl RoomMedia {
         let key = self.key(&id)?;
         match msg {
             FluxClientMsg::SdpOffer { sdp } => {
-                legs(&sdp)?;
                 let sdp = capture_offer(sdp, &self.members[&key].reserved);
+                let offered = legs(&sdp)?;
                 let answer = s
                     .with_peer(key, |peer| peer.answer(&sdp))
                     .map_err(transport_error)?;
-                let negotiated = legs(&answer)?;
-                let member = self.members.get_mut(&key).unwrap();
-                for (_, link) in member.outputs.values() {
-                    let _ = r.unsubscribe(*link, &mut Vec::new());
-                }
-                member.outputs.clear();
-                member.legs = negotiated;
-                self.reconcile(r, s);
-                Ok(vec![MediaEffect::Signal {
+                let mut negotiated = legs(&answer)?;
+                // Only accept directions and payloads agreed by both ends.
+                negotiated.retain_mut(|leg| {
+                    let Some(remote) = offered
+                        .iter()
+                        .find(|l| l.mid == leg.mid && leg.video == l.video)
+                    else {
+                        return false;
+                    };
+                    leg.receiving &= remote.sending;
+                    leg.sending &= remote.receiving;
+                    leg.codecs.retain(|c| remote.codecs.contains(c));
+                    true
+                });
+                let mut effects = self.renegotiate(r, s, key, negotiated);
+                effects.push(MediaEffect::Signal {
                     peer_id: id,
                     message: FluxServerMsg::SdpAnswer { sdp: answer },
-                }])
+                });
+                Ok(effects)
             }
             FluxClientMsg::SdpAnswer { sdp } => {
+                let mut negotiated = legs(&sdp)?;
+                for leg in &mut negotiated {
+                    std::mem::swap(&mut leg.receiving, &mut leg.sending);
+                }
                 s.with_peer(key, |peer| peer.accept(&sdp))
                     .map_err(transport_error)?;
-                Ok(vec![])
+                Ok(self.renegotiate(r, s, key, negotiated))
             }
             FluxClientMsg::IceCandidate { candidate, .. } => {
                 if !candidate.is_empty() {
@@ -519,15 +596,26 @@ impl RoomMedia {
                 if let Ok(link) = result {
                     p.outputs.insert(t.key, (mid, link));
                     if t.kind.is_video() {
-                        video::catch_up(r, s, self.wire, link, now, &mut effects);
+                        replay::catch_up(
+                            r,
+                            s,
+                            replay::Target {
+                                track: t.key,
+                                video: &t.video,
+                                mid,
+                                link,
+                            },
+                            self.clock,
+                            &mut effects,
+                        );
                     }
                 }
             }
         }
-        self.feedback(&effects);
+        self.feedback(s, &effects);
     }
 
-    fn feedback(&self, effects: &[RouterEffect]) {
+    fn feedback(&self, shard: &mut Shard, effects: &[RouterEffect]) {
         for effect in effects {
             let notice = match effect {
                 RouterEffect::LayerDemandChanged(n) if n.room_id == self.id => n.clone(),
@@ -535,14 +623,18 @@ impl RoomMedia {
                     publisher,
                     track,
                     layer,
-                    ..
+                    kind,
                 } => {
                     let Some(p) = self.members.get(publisher) else {
                         continue;
                     };
-                    let Some(t) = self.tracks.values().find(|t| t.key == *track) else {
+                    let Some(((_, mid), t)) = self.tracks.iter().find(|(_, t)| t.key == *track)
+                    else {
                         continue;
                     };
+                    let rid = layer.and_then(|q| t.video.get(&q)).and_then(|v| v.rid);
+                    let _ =
+                        shard.with_peer(*publisher, |peer| peer.request_keyframe(*mid, rid, *kind));
                     LayerDemandNotice {
                         room_id: self.id.clone(),
                         publisher_id: p.id.clone(),
@@ -566,15 +658,36 @@ impl RoomMedia {
         now: Tick,
         effects: &[RouterEffect],
     ) {
-        self.feedback(effects);
+        self.feedback(shard, effects);
         // Coalesce incoming PLI/FIR by generational downlink. A removed
         // subscription is rejected by catch_up and cannot feed a reused slot.
         if !self.replay_requests.is_empty() {
             let mut replay_effects = Vec::new();
             for link in self.replay_requests.drain() {
-                video::catch_up(r, shard, self.wire, link, now, &mut replay_effects);
+                let Some((&track, &(mid, _))) = self
+                    .members
+                    .get(&link.peer)
+                    .and_then(|m| m.outputs.iter().find(|(_, (_, l))| *l == link))
+                else {
+                    continue;
+                };
+                let Some(t) = self.tracks.values().find(|t| t.key == track) else {
+                    continue;
+                };
+                replay::catch_up(
+                    r,
+                    shard,
+                    replay::Target {
+                        track,
+                        video: &t.video,
+                        mid,
+                        link,
+                    },
+                    self.clock,
+                    &mut replay_effects,
+                );
             }
-            self.feedback(&replay_effects);
+            self.feedback(shard, &replay_effects);
         }
         let expired: Vec<_> = self
             .tracks
@@ -647,18 +760,42 @@ impl RoomMedia {
         else {
             return;
         };
+        let video = leg.video;
+        let layer = if video {
+            match input.rid {
+                Some(rid) => {
+                    let Some(q) = QualityLayer::from_rid(&rid) else {
+                        return;
+                    };
+                    Some(q)
+                }
+                None => Some(QualityLayer::High),
+            }
+        } else {
+            None
+        };
+        let private = member.reserved.contains(&*mid);
+        if !private
+            && self
+                .tracks
+                .get(&(key, mid))
+                .is_some_and(|t| t.codec != input.codec)
+        {
+            // A sender may switch between two already negotiated payload types.
+            self.retire(r, s, key, mid);
+        }
         if let Entry::Vacant(entry) = self.tracks.entry((key, mid)) {
-            if member.reserved.contains(&*mid) {
+            if private {
                 return;
             }
-            let kind = if !leg.video {
+            let kind = if !video {
                 MediaKind::Audio
             } else if input.header.is_presentation {
                 MediaKind::ScreenShare
             } else {
                 MediaKind::Camera
             };
-            let layers: &[_] = if !leg.video {
+            let layers: &[_] = if !video {
                 &[]
             } else if input.rid.is_some() {
                 &[QualityLayer::Low, QualityLayer::Medium, QualityLayer::High]
@@ -668,7 +805,7 @@ impl RoomMedia {
             let Ok(track) = r.publish_public(key, &mid, kind, input.codec, layers) else {
                 return;
             };
-            entry.insert(Track {
+            let track = entry.insert(Track {
                 key: track,
                 kind,
                 codec: input.codec,
@@ -676,33 +813,16 @@ impl RoomMedia {
                 epoch: ScopeEpoch(0),
                 video: HashMap::new(),
             });
+            if let Some(q) = layer {
+                // The first subscription can immediately request a keyframe.
+                track.video.entry(q).or_default().rid = input.rid;
+            }
             self.reconcile(r, s);
         }
         let t = self.tracks.get_mut(&(key, mid)).unwrap();
         if t.codec != input.codec {
             return;
         }
-        let layer = if t.kind.is_video() {
-            match input.rid {
-                Some(rid) => QualityLayer::from_rid(&rid),
-                None => Some(QualityLayer::High),
-            }
-        } else {
-            None
-        };
-        let video_meta = if let Some(layer) = layer {
-            let state = t.video.entry(layer).or_default();
-            let prior = state.config;
-            let Some(meta) = state.parse(input.codec, input.header, &input.payload) else {
-                return;
-            };
-            if prior != state.config {
-                let _ = r.configure_layer(t.key, layer, state.config);
-            }
-            Some(meta)
-        } else {
-            None
-        };
         let pkt = IngressPacketRef {
             room: self.local,
             publisher: key,
@@ -713,10 +833,38 @@ impl RoomMedia {
             scope: &t.scope,
             scope_epoch: t.epoch,
             header: input.header,
-            video_meta,
+            video_meta: None,
             payload: &input.payload,
             arrival: now,
         };
+        if let Some(layer) = layer {
+            let state = t.video.entry(layer).or_default();
+            state.rid = input.rid;
+            let prior = state.config;
+            let meta = state.parse(input.codec, input.header, &input.payload);
+            if prior != state.config {
+                let _ = r.configure_layer(t.key, layer, state.config);
+            }
+            if let Some(meta) = meta {
+                state.dispatch(input.header, &input.payload, meta, |header, payload, m| {
+                    let mut out = WireFanout {
+                        wire: self.wire,
+                        inner: s.fanout(payload),
+                    };
+                    r.route(
+                        &IngressPacketRef {
+                            header,
+                            video_meta: Some(m),
+                            payload,
+                            ..pkt
+                        },
+                        &mut out,
+                        &mut self.tap,
+                    );
+                });
+            }
+            return;
+        }
         let mut fanout = WireFanout {
             wire: self.wire,
             inner: s.fanout(&input.payload),
@@ -761,8 +909,6 @@ impl EgressSink for WireFanout<'_> {
     }
 }
 
-// Peer keeps direct_api private. A cold, unsent probe uses its actual
-// stream_tx_by_mid lookup without guessing a PT or parsing SSRC/FID groups.
 fn bind(
     peer: &mut Peer,
     r: &mut Router,
@@ -772,9 +918,7 @@ fn bind(
     now: Tick,
     effects: &mut Vec<RouterEffect>,
 ) -> io::Result<DownlinkKey> {
-    let probe = DownlinkKey::new(peer.key(), 128, 0);
-    let binding = peer.bind(probe, mid, None, t.codec, t.epoch)?;
-    peer.unbind(probe);
+    let binding = peer.preview_binding_for(mid, None, t.codec)?;
     let opts = SubscriptionOptions {
         dst_ssrc: binding.ssrc,
         dst_pt: binding.pt,

@@ -15,8 +15,12 @@ fn main() -> std::io::Result<()> {
             let server = FluxServer::bind_live(config).await?;
             let cfg = server.config();
             eprintln!(
-                "fluxrtcd HTTP {} media UDP/TCP {} TURN {}",
-                cfg.listen, cfg.udp_mux_port, cfg.stun_turn_port
+                "fluxrtcd HTTP {} media UDP {} TCP {} TURN {} advertised {:?}",
+                cfg.listen,
+                cfg.udp_mux_port,
+                cfg.ice_tcp_port,
+                cfg.stun_turn_port,
+                cfg.advertised_ips
             );
             axum::serve(listener, server.router()).await
         })

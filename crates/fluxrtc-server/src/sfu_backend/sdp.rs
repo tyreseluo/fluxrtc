@@ -17,6 +17,7 @@ pub(super) fn legs(sdp: &str) -> Result<Vec<Leg>> {
         if !matches!(kind, Some("audio" | "video")) || fields.next() == Some("0") {
             continue;
         }
+        let payloads: Vec<_> = fields.skip(1).collect();
         let mut mid = None;
         let (mut sending, mut receiving) = (true, true);
         let mut codecs = Vec::new();
@@ -33,6 +34,7 @@ pub(super) fn legs(sdp: &str) -> Result<Vec<Leg>> {
             if let Some(name) = line
                 .strip_prefix("a=rtpmap:")
                 .and_then(|v| v.split_once(' '))
+                .filter(|(pt, _)| payloads.contains(pt))
                 .and_then(|(_, spec)| spec.split('/').next())
             {
                 match name.to_ascii_lowercase().as_str() {
