@@ -18,7 +18,7 @@ use fluxrtc_proto::{
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -30,6 +30,104 @@ use tokio::{
     task::JoinSet,
     time::{sleep_until, timeout},
 };
+
+/// Wildcard listeners with independent public ICE candidates. Ports of zero
+/// request distinct ephemeral ports. Use the same nonzero port for both to
+/// explicitly share a port number. Address order determines [Mux::addr].
+#[derive(Clone, Debug)]
+pub struct MuxConfig {
+    pub udp_port: u16,
+    pub tcp_port: u16,
+    pub advertised_ips: Vec<IpAddr>,
+    pub shards: usize,
+}
+
+pub(crate) fn normalize_ips(ips: &mut Vec<IpAddr>) -> io::Result<()> {
+    let mut unique = HashSet::new();
+    ips.retain_mut(|ip| {
+        *ip = ip.to_canonical();
+        unique.insert(*ip)
+    });
+    if ips.is_empty()
+        || ips
+            .iter()
+            .any(|ip| ip.is_unspecified() || ip.is_multicast())
+    {
+        return Err(invalid("expected concrete advertised IP addresses"));
+    }
+    Ok(())
+}
+
+pub(crate) fn wildcard(ips: &[IpAddr]) -> IpAddr {
+    if ips.iter().any(IpAddr::is_ipv6) {
+        Ipv6Addr::UNSPECIFIED.into()
+    } else {
+        Ipv4Addr::UNSPECIFIED.into()
+    }
+}
+
+pub(crate) fn bind_socket(addr: SocketAddr, kind: socket2::Type) -> io::Result<socket2::Socket> {
+    let sock_addr = socket2::SockAddr::from(addr);
+    let socket = socket2::Socket::new(sock_addr.domain(), kind, None)?;
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        socket.set_only_v6(false)?;
+    }
+    socket.set_nonblocking(true)?;
+    // Kernel limits vary (notably on macOS). Retain the OS buffer if capped.
+    let _ = socket.set_recv_buffer_size(4 << 20);
+    let _ = socket.set_send_buffer_size(4 << 20);
+    socket.bind(&sock_addr)?;
+    Ok(socket)
+}
+
+pub(crate) fn normalized(addr: SocketAddr) -> SocketAddr {
+    match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => SocketAddr::new(ip.into(), addr.port()),
+        IpAddr::V6(_) => addr, // preserve the IPv6 scope ID
+    }
+}
+
+pub(crate) fn wire(addr: SocketAddr, dual: bool) -> SocketAddr {
+    match (addr.ip(), dual) {
+        (IpAddr::V4(ip), true) => SocketAddr::new(ip.to_ipv6_mapped().into(), addr.port()),
+        _ => addr,
+    }
+}
+
+// recv_from on a wildcard socket has no destination IP. Use the advertised
+// address with the longest common prefix, keeping config order for ties.
+pub(crate) fn local_ip(ips: &[IpAddr], remote: IpAddr) -> Option<IpAddr> {
+    if let &[ip] = ips {
+        return (ip.is_ipv4() == remote.is_ipv4()).then_some(ip);
+    }
+    ips.iter()
+        .rev()
+        .copied()
+        .filter_map(|ip| {
+            let prefix = match (ip, remote) {
+                (IpAddr::V4(a), IpAddr::V4(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros(),
+                (IpAddr::V6(a), IpAddr::V6(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros(),
+                _ => return None,
+            };
+            Some((prefix, ip))
+        })
+        .max_by_key(|p| p.0)
+        .map(|p| p.1)
+}
+
+impl MuxConfig {
+    fn destination(&self, source: Tuple, local: Option<IpAddr>) -> Option<SocketAddr> {
+        let ip = local
+            .filter(|ip| self.advertised_ips.contains(ip))
+            .or_else(|| local_ip(&self.advertised_ips, source.1.ip()))?;
+        let port = if source.0 == Protocol::Tcp {
+            self.tcp_port
+        } else {
+            self.udp_port
+        };
+        Some(SocketAddr::new(ip, port))
+    }
+}
 
 type Tuple = (Protocol, SocketAddr);
 // A queued frame must not keep its own channel or registration alive.
@@ -201,6 +299,7 @@ impl Routes {
 struct Datagram {
     peer: PeerKey,
     source: Tuple,
+    local: Option<IpAddr>,
     check: Option<Check>,
     at: Instant,
     bytes: PacketLease,
@@ -224,7 +323,7 @@ impl Dispatcher {
             other => self.routes.apply(other),
         }
     }
-    fn dispatch(&mut self, source: Tuple, bytes: &[u8], writer: Option<Writer>) {
+    fn dispatch(&mut self, source: Tuple, bytes: &[u8], tcp: Option<(IpAddr, Writer)>) {
         let at = Instant::now();
         let (owner, check) = if bytes.starts_with(&[0, 1]) {
             let Ok(msg) = StunMessage::parse(bytes) else {
@@ -247,11 +346,13 @@ impl Dispatcher {
         let Ok(bytes) = inlet.arena.store(bytes) else {
             return;
         };
+        let (local, writer) = tcp.unzip();
         if inlet
             .queue
             .try_push(Datagram {
                 peer: owner.peer,
                 source,
+                local,
                 check,
                 at,
                 bytes,
@@ -270,7 +371,7 @@ impl Dispatcher {
     ) {
         let mut buf = vec![0; 65536];
         let mut streams = JoinSet::new();
-        let (tx, mut frames) = mpsc::channel::<(SocketAddr, Vec<u8>, Writer)>(256);
+        let (tx, mut frames) = mpsc::channel::<TcpPacket>(256);
         loop {
             for _ in 0..BURST {
                 let Ok(c) = routes.try_recv() else { break };
@@ -291,26 +392,28 @@ impl Dispatcher {
                     }
                     for _ in 0..BURST {
                         let Ok((n, src)) = socket.try_recv_from(&mut buf) else { break };
-                        self.dispatch((Protocol::Udp, src), &buf[..n], None);
+                        self.dispatch((Protocol::Udp, normalized(src)), &buf[..n], None);
                     }
                 }
                 Ok((stream, addr)) = listener.accept(), if streams.len() < 1024 => {
-                    streams.spawn(tcp_stream(stream, addr, tx.clone()));
+                    streams.spawn(tcp_stream(stream, normalized(addr), tx.clone()));
                 }
                 Some(_) = streams.join_next(), if !streams.is_empty() => {}
-                Some((addr, bytes, writer)) = frames.recv() => {
-                    self.dispatch((Protocol::Tcp, addr), &bytes, Some(writer));
+                Some((addr, local, bytes, writer)) = frames.recv() => {
+                    self.dispatch((Protocol::Tcp, addr), &bytes, Some((local, writer)));
                 }
             }
         }
     }
 }
 
+type TcpPacket = (SocketAddr, IpAddr, Vec<u8>, Writer);
 async fn tcp_stream(
     stream: TcpStream,
     addr: SocketAddr,
-    frames: mpsc::Sender<(SocketAddr, Vec<u8>, Writer)>,
+    frames: mpsc::Sender<TcpPacket>,
 ) -> io::Result<()> {
+    let local = stream.local_addr()?.ip().to_canonical();
     stream.set_nodelay(true)?;
     let (mut reader, writer) = stream.into_split();
     let (send, recv) = mpsc::channel(256);
@@ -323,7 +426,7 @@ async fn tcp_stream(
             let mut bytes = vec![0; len];
             timeout(CONSENT, reader.read_exact(&mut bytes)).await??;
             frames
-                .send((addr, bytes, send.clone()))
+                .send((addr, local, bytes, send.clone()))
                 .await
                 .map_err(|_| invalid("mux closed"))?;
         }
@@ -377,7 +480,8 @@ async fn write_frames(
 }
 
 pub struct Mux {
-    addr: SocketAddr,
+    config: Arc<MuxConfig>,
+    bind_ip: IpAddr,
     commands: Vec<mpsc::Sender<Command>>,
     updates: mpsc::Sender<Route>,
     _tasks: JoinSet<()>,
@@ -401,7 +505,7 @@ impl Mux {
     pub async fn bind_with<H>(
         addr: SocketAddr,
         count: usize,
-        mut factory: impl FnMut(usize) -> H,
+        factory: impl FnMut(usize) -> H,
     ) -> io::Result<Self>
     where
         H: FnMut(&mut Shard, RoomKey, PeerKey, PeerEvent) + Send + 'static,
@@ -409,14 +513,82 @@ impl Mux {
         if !(1..=256).contains(&count) || addr.ip().is_unspecified() {
             return Err(invalid("expected advertised address and 1..=256 shards"));
         }
-        let udp = std::net::UdpSocket::bind(addr)?;
-        udp.set_nonblocking(true)?;
-        let sock = socket2::SockRef::from(&udp);
-        let _ = sock.set_recv_buffer_size(4 << 20);
-        let _ = sock.set_send_buffer_size(4 << 20);
-        let socket = Arc::new(UdpSocket::from_std(udp)?);
-        let addr = socket.local_addr()?;
-        let listener = TcpListener::bind(addr).await?;
+        let socket = UdpSocket::from_std(bind_socket(addr, socket2::Type::DGRAM)?.into())?;
+        let listener = TcpListener::bind(socket.local_addr()?).await?;
+        let config = MuxConfig {
+            udp_port: addr.port(),
+            tcp_port: addr.port(),
+            advertised_ips: vec![addr.ip().to_canonical()],
+            shards: count,
+        };
+        Self::start(config, socket, listener, factory)
+    }
+
+    /// Listen on all interfaces and advertise only the configured ICE addresses.
+    pub async fn bind_config(
+        config: MuxConfig,
+        handler: impl Fn(&mut Shard, RoomKey, PeerKey, PeerEvent) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let handler = Arc::new(handler);
+        Self::bind_config_with(config, move |_| {
+            let callback = handler.clone();
+            move |s: &mut Shard, r, p, e| callback(s, r, p, e)
+        })
+        .await
+    }
+
+    /// As [Self::bind_config], with one mutable callback per shard.
+    pub async fn bind_config_with<H>(
+        mut config: MuxConfig,
+        factory: impl FnMut(usize) -> H,
+    ) -> io::Result<Self>
+    where
+        H: FnMut(&mut Shard, RoomKey, PeerKey, PeerEvent) + Send + 'static,
+    {
+        if !(1..=256).contains(&config.shards) {
+            return Err(invalid("expected 1..=256 shards"));
+        }
+        normalize_ips(&mut config.advertised_ips)?;
+        let ip = wildcard(&config.advertised_ips);
+        let udp = || {
+            UdpSocket::from_std(
+                bind_socket((ip, config.udp_port).into(), socket2::Type::DGRAM)?.into(),
+            )
+        };
+        let tcp = || {
+            let s = bind_socket((ip, config.tcp_port).into(), socket2::Type::STREAM)?;
+            s.listen(128)?;
+            TcpListener::from_std(s.into())
+        };
+        let mut socket = udp()?;
+        let mut listener = tcp()?;
+        // UDP and TCP ephemeral ranges can overlap. Keep the first socket
+        // alive during retry so the OS cannot allocate the same port.
+        if socket.local_addr()?.port() == listener.local_addr()?.port() {
+            if config.tcp_port == 0 {
+                listener = tcp()?;
+            } else if config.udp_port == 0 {
+                socket = udp()?;
+            }
+        }
+        Self::start(config, socket, listener, factory)
+    }
+
+    fn start<H>(
+        mut config: MuxConfig,
+        udp: UdpSocket,
+        listener: TcpListener,
+        mut factory: impl FnMut(usize) -> H,
+    ) -> io::Result<Self>
+    where
+        H: FnMut(&mut Shard, RoomKey, PeerKey, PeerEvent) + Send + 'static,
+    {
+        let bound = udp.local_addr()?;
+        config.udp_port = bound.port();
+        config.tcp_port = listener.local_addr()?.port();
+        let count = config.shards;
+        let config = Arc::new(config);
+        let socket = Arc::new(udp);
         let (updates, rx) = mpsc::channel(4096);
         let mut tasks = JoinSet::new();
         let mut commands = Vec::new();
@@ -433,8 +605,8 @@ impl Mux {
             commands.push(tx);
             let worker = Shard {
                 index,
-                count,
-                addr,
+                config: config.clone(),
+                dual: bound.is_ipv6(),
                 socket: socket.clone(),
                 routes: updates.clone(),
                 timers: Timers::default(),
@@ -457,21 +629,32 @@ impl Mux {
             .run(socket, listener, rx),
         );
         Ok(Self {
-            addr,
+            config,
+            bind_ip: bound.ip(),
             commands,
             updates,
             _tasks: tasks,
         })
     }
+    /// The first advertised UDP endpoint, including the assigned port.
     pub fn addr(&self) -> SocketAddr {
-        self.addr
+        SocketAddr::new(self.config.advertised_ips[0], self.udp_port())
+    }
+    pub fn udp_port(&self) -> u16 {
+        self.config.udp_port
+    }
+    pub fn tcp_port(&self) -> u16 {
+        self.config.tcp_port
+    }
+    pub fn advertised_ips(&self) -> &[IpAddr] {
+        &self.config.advertised_ips
     }
     pub async fn turn(&self, port: u16, secret: String) -> io::Result<TurnService> {
         TurnService::bind(
-            self.addr.ip(),
+            self.bind_ip,
             TurnConfig {
-                advertised_ips: vec![self.addr.ip()],
-                udp_mux_port: self.addr.port(),
+                advertised_ips: self.advertised_ips().to_vec(),
+                udp_mux_port: self.udp_port(),
                 stun_turn_port: port,
                 turn_secret: secret,
             },
@@ -592,8 +775,8 @@ struct Blocked {
 }
 pub struct Shard {
     pub index: usize,
-    count: usize,
-    addr: SocketAddr,
+    config: Arc<MuxConfig>,
+    dual: bool,
     socket: Arc<UdpSocket>,
     routes: mpsc::Sender<Route>,
     timers: Timers,
@@ -618,15 +801,17 @@ impl Shard {
     }
     pub fn join(&mut self, room: RoomKey, key: PeerKey, red: bool) -> io::Result<()> {
         if room == RoomKey::INVALID
-            || room.index() % self.count != self.index
+            || room.index() % self.config.shards != self.index
             || key == PeerKey::INVALID
             || self.peers.keys().any(|k| k.slot == key.slot)
         {
             return Err(invalid("invalid room or occupied peer slot"));
         }
         let mut peer = Peer::new(key, true, red, Instant::now())?;
-        peer.add_host(self.addr, false)?;
-        peer.add_host(self.addr, true)?;
+        for &ip in &self.config.advertised_ips {
+            peer.add_host(SocketAddr::new(ip, self.config.udp_port), false)?;
+            peer.add_host(SocketAddr::new(ip, self.config.tcp_port), true)?;
+        }
         let frag = peer.ufrag();
         let registration = self.routes.try_reserve().map_err(invalid)?;
         if !self.timers.update(key, peer.deadline()) {
@@ -696,12 +881,18 @@ impl Shard {
         let Some(member) = self.peers.get_mut(&d.peer) else {
             return;
         };
+        let Some(destination) = self.config.destination(d.source, d.local) else {
+            return;
+        };
         let (proto, source) = d.source;
-        if let Ok(Some(nom)) =
-            member
-                .peer
-                .receive_routed(Instant::now(), proto, source, self.addr, &d.bytes, d.check)
-        {
+        if let Ok(Some(nom)) = member.peer.receive_routed(
+            Instant::now(),
+            proto,
+            source,
+            destination,
+            &d.bytes,
+            d.check,
+        ) {
             if let Some(w) = d.writer.as_ref() {
                 if member.probes.len() < BURST {
                     member.probes.insert(source, w.clone());
@@ -729,7 +920,10 @@ impl Shard {
             })
         {
             self.dropped.0 += 1;
-        } else if let Err(e) = self.socket.try_send_to(&p.frame.data, p.dst) {
+        } else if let Err(e) = self
+            .socket
+            .try_send_to(&p.frame.data, wire(p.dst, self.dual))
+        {
             if e.kind() == io::ErrorKind::WouldBlock {
                 self.blocked = Some(p)
             } else {
@@ -784,7 +978,10 @@ impl Shard {
                 if writer.try_send(frame).is_err() {
                     self.dropped.0 += 1
                 }
-            } else if let Err(e) = self.socket.try_send_to(&frame.data, tx.destination) {
+            } else if let Err(e) = self
+                .socket
+                .try_send_to(&frame.data, wire(tx.destination, self.dual))
+            {
                 if e.kind() == io::ErrorKind::WouldBlock {
                     self.blocked = Some(Blocked {
                         key,
@@ -953,6 +1150,37 @@ mod tests {
         pin::Pin,
         task::{Context, Poll},
     };
+    #[test]
+    fn match_lan_tailscale_and_nat_destinations() {
+        let lan: IpAddr = "192.168.2.188".parse().unwrap();
+        let tail: IpAddr = "100.111.75.16".parse().unwrap();
+        let cfg = MuxConfig {
+            advertised_ips: vec![lan, tail],
+            udp_port: 7882,
+            tcp_port: 7881,
+            shards: 1,
+        };
+        let remote = "100.111.75.17:1234".parse().unwrap();
+        assert_eq!(
+            cfg.destination((Protocol::Udp, remote), None),
+            Some((tail, 7882).into())
+        );
+        assert_eq!(
+            cfg.destination((Protocol::Tcp, remote), Some(lan)),
+            Some((lan, 7881).into())
+        );
+        // An internal destination rewritten by the cloud NAT is not a candidate.
+        assert_eq!(
+            cfg.destination((Protocol::Tcp, remote), Some("10.0.0.7".parse().unwrap())),
+            Some((tail, 7881).into())
+        );
+        assert_eq!(
+            cfg.destination((Protocol::Udp, "[::1]:9999".parse().unwrap()), None),
+            None
+        );
+        assert_eq!(normalized(wire(remote, true)), remote);
+    }
+
     #[derive(Default)]
     struct Writes(Vec<Vec<u8>>, bool);
     impl AsyncWrite for Writes {

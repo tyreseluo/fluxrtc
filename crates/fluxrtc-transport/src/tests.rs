@@ -879,3 +879,255 @@ fn preview_selects_codec_and_tracks_ssrc_reset() {
     );
     assert_eq!(fresh.ssrc, 7777);
 }
+
+pub(crate) fn multi_config(dual: bool) -> MuxConfig {
+    let mut ips = vec!["198.51.100.10".parse().unwrap(), address(0).ip()];
+    if dual {
+        ips.push("::1".parse().unwrap());
+    }
+    MuxConfig {
+        udp_port: 0,
+        tcp_port: 0,
+        advertised_ips: ips,
+        shards: 2,
+    }
+}
+
+#[tokio::test]
+async fn invalid_mux_configs_fail_before_listening() {
+    for ips in [
+        vec![],
+        vec!["0.0.0.0"],
+        vec!["::"],
+        vec!["224.0.0.1"],
+        vec!["ff02::1"],
+        vec!["::ffff:0.0.0.0"],
+    ] {
+        let cfg = MuxConfig {
+            advertised_ips: ips.into_iter().map(|v| v.parse().unwrap()).collect(),
+            ..multi_config(false)
+        };
+        assert!(Mux::bind_config(cfg, |_, _, _, _| {}).await.is_err());
+    }
+    for shards in [0, 257] {
+        let cfg = MuxConfig {
+            shards,
+            ..multi_config(false)
+        };
+        assert!(Mux::bind_config(cfg, |_, _, _, _| {}).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn legacy_listener_retains_concrete_shared_port() {
+    let mux = Mux::bind(address(0), 1, |_, _, _, _| {}).await.unwrap();
+    assert_eq!(mux.addr(), address(mux.udp_port()));
+    assert_eq!(mux.tcp_port(), mux.udp_port());
+    assert_eq!(mux.advertised_ips(), [address(0).ip()]);
+}
+
+enum Loopback {
+    Udp(UdpSocket),
+    Tcp(tokio::net::TcpStream),
+}
+impl Loopback {
+    async fn readable(&self) -> std::io::Result<()> {
+        match self {
+            Self::Udp(s) => s.peek(&mut [0; 1]).await.map(|_| ()),
+            Self::Tcp(s) => s.peek(&mut [0; 1]).await.map(|_| ()),
+        }
+    }
+    async fn receive(&mut self, buf: &mut [u8]) -> usize {
+        use tokio::io::AsyncReadExt;
+        match self {
+            Self::Udp(s) => s.recv(buf).await.unwrap(),
+            Self::Tcp(s) => {
+                let n = s.read_u16().await.unwrap() as usize;
+                s.read_exact(&mut buf[..n]).await.unwrap();
+                n
+            }
+        }
+    }
+    async fn send(&mut self, data: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        match self {
+            Self::Udp(s) => assert_eq!(s.send(data).await.unwrap(), data.len()),
+            Self::Tcp(s) => {
+                let mut frame = (data.len() as u16).to_be_bytes().to_vec();
+                frame.extend_from_slice(data);
+                s.write_all(&frame).await.unwrap();
+            }
+        }
+    }
+}
+
+fn assert_candidates(answer: &str, mux: &Mux) {
+    let lines: Vec<_> = answer
+        .lines()
+        .filter(|s| s.starts_with("a=candidate:"))
+        .collect();
+    for ip in mux.advertised_ips() {
+        for (proto, port) in [("udp", mux.udp_port()), ("tcp", mux.tcp_port())] {
+            assert!(
+                lines.iter().any(|line| {
+                    let fields: Vec<_> = line.split_ascii_whitespace().collect();
+                    fields[2].eq_ignore_ascii_case(proto)
+                        && fields[4] == ip.to_string()
+                        && fields[5] == port.to_string()
+                        && fields[7] == "host"
+                        && (proto == "udp" || line.contains("tcptype passive"))
+                }),
+                "missing {ip}:{port}/{proto} in {lines:?}"
+            );
+        }
+    }
+}
+
+async fn multi_srtp(cfg: MuxConfig, ip: std::net::IpAddr, proto: Protocol) {
+    let room = RoomKey::new(1, 1);
+    let key = PeerKey::new(2, 1);
+    let mux = Mux::bind_config_with(cfg.clone(), |index| {
+        move |s: &mut Shard, r, k, event| {
+            if let PeerEvent::Media(p) = event {
+                assert_eq!((index, r, k), (1, room, key));
+                s.with_peer(k, |peer| {
+                    let (down, rewrite, _) = edge(peer, p.mid);
+                    assert_eq!(
+                        forward(peer, &down, rewrite, p.payload[1]),
+                        SendOutcome::Queued
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(mux.advertised_ips(), cfg.advertised_ips);
+    assert_eq!(
+        mux.addr(),
+        SocketAddr::new(cfg.advertised_ips[0], mux.udp_port())
+    );
+    assert_ne!(mux.udp_port(), 0);
+    assert_ne!(mux.tcp_port(), 0);
+    assert_ne!(mux.udp_port(), mux.tcp_port());
+    let mut client = Peer::new(key, false, false, Instant::now()).unwrap();
+    let remote = SocketAddr::new(
+        ip,
+        if proto == Protocol::Udp {
+            mux.udp_port()
+        } else {
+            mux.tcp_port()
+        },
+    );
+    // Simulate port-preserving DNAT when only the public IP is advertised.
+    // str0m sees the public candidate while all socket I/O stays on loopback.
+    let dial = if ip.is_loopback() {
+        remote
+    } else {
+        address(remote.port())
+    };
+    let (mut link, local) = if proto == Protocol::Udp {
+        let socket = UdpSocket::bind((dial.ip(), 0)).await.unwrap();
+        socket.connect(dial).await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        client.add_host(addr, false).unwrap();
+        (Loopback::Udp(socket), addr)
+    } else {
+        let socket = tokio::net::TcpStream::connect(dial).await.unwrap();
+        socket.set_nodelay(true).unwrap();
+        let addr = socket.local_addr().unwrap();
+        client
+            .add_tcp_host(addr, str0m::net::TcpType::Active)
+            .unwrap();
+        (Loopback::Tcp(socket), addr)
+    };
+    let (mid, offer) = client
+        .offer(Kind::Audio, Direction::SendRecv, "mic".into())
+        .unwrap();
+    let answer = mux
+        .call(room, move |s| {
+            s.join(room, key, false)?;
+            s.with_peer(key, |p| p.answer(&offer))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_candidates(&answer, &mux);
+    // Exercise only the selected local route. No probe leaves loopback.
+    let mut answer = answer
+        .lines()
+        .filter(|line| {
+            !line.starts_with("a=candidate:")
+                || line.contains(&format!(" {ip} {} typ host", remote.port()))
+        })
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    answer.push_str("\r\n");
+    client.accept(&answer).unwrap();
+    let (up, rewrite, _) = edge(&mut client, mid);
+    let mut sent = false;
+    let mut buf = vec![0; 65536];
+    let exchange = async {
+        loop {
+            if client.connected() && !sent {
+                sent = true;
+                assert_eq!(forward(&mut client, &up, rewrite, 7), SendOutcome::Queued);
+            }
+            while let Some(tx) = client.transmit(Instant::now()) {
+                assert_eq!((tx.proto, tx.destination), (proto, remote));
+                link.send(&tx.contents).await;
+            }
+            tokio::select! {
+                result = link.readable() => {
+                    result.unwrap();
+                    let n = link.receive(&mut buf).await;
+                    client.receive(Instant::now(), proto, remote, local, &buf[..n]).unwrap();
+                }
+                _ = tokio::time::sleep_until(client.deadline().into()) => {
+                    client.timeout(Instant::now()).unwrap();
+                }
+            }
+            while let Some(event) = client.event() {
+                if let PeerEvent::Media(packet) = event {
+                    assert!(sent);
+                    assert_eq!(packet.payload.as_ref(), [0xf8, 7]);
+                    return;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), exchange)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cloud_nat_sdp_and_bidirectional_srtp_udp() {
+    multi_srtp(multi_config(false), address(0).ip(), Protocol::Udp).await;
+}
+
+#[tokio::test]
+async fn cloud_nat_sdp_and_bidirectional_srtp_ice_tcp() {
+    multi_srtp(multi_config(false), address(0).ip(), Protocol::Tcp).await;
+}
+
+#[tokio::test]
+async fn mixed_family_bidirectional_srtp_on_both_protocols() {
+    for ip in [address(0).ip(), "::1".parse().unwrap()] {
+        for proto in [Protocol::Udp, Protocol::Tcp] {
+            multi_srtp(multi_config(true), ip, proto).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn public_only_candidate_through_simulated_dnat() {
+    let mut cfg = multi_config(false);
+    cfg.advertised_ips.truncate(1);
+    let public = cfg.advertised_ips[0];
+    for proto in [Protocol::Udp, Protocol::Tcp] {
+        multi_srtp(cfg.clone(), public, proto).await;
+    }
+}

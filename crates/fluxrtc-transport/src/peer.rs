@@ -315,19 +315,25 @@ impl Peer {
         self.queue.pop(now)
     }
     pub fn add_host(&mut self, addr: SocketAddr, tcp: bool) -> io::Result<()> {
-        let candidate = if tcp {
-            Candidate::builder()
-                .tcp()
-                .host(addr)
-                .tcptype(TcpType::Passive)
-                .build()
-                .map_err(invalid)?
-        } else {
-            Candidate::host(addr, "udp").map_err(invalid)?
-        };
+        if tcp {
+            return self.add_tcp_host(addr, TcpType::Passive);
+        }
+        self.rtc
+            .add_local_candidate(Candidate::host(addr, "udp").map_err(invalid)?);
+        self.drain(Instant::now(), None).map(|_| ())
+    }
+
+    pub(crate) fn add_tcp_host(&mut self, addr: SocketAddr, role: TcpType) -> io::Result<()> {
+        let candidate = Candidate::builder()
+            .tcp()
+            .host(addr)
+            .tcptype(role)
+            .build()
+            .map_err(invalid)?;
         self.rtc.add_local_candidate(candidate);
         self.drain(Instant::now(), None).map(|_| ())
     }
+
     pub fn remote_candidate(&mut self, candidate: Candidate) -> io::Result<()> {
         self.rtc.add_remote_candidate(candidate);
         self.drain(Instant::now(), None).map(|_| ())

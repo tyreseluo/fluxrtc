@@ -1,6 +1,9 @@
 //! RFC 5389 and TURN over UDP. Each control tuple owns a separate sans-I/O
 //! server so expired REST credentials, nonces and permissions die together.
-use crate::invalid;
+use crate::{
+    invalid,
+    mux::{bind_socket, local_ip, normalize_ips, normalized, wildcard, wire},
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use fluxrtc_proto::IceServerConfig;
 use hmac::{Hmac, Mac};
@@ -33,7 +36,7 @@ pub struct TurnConfig {
 }
 impl TurnConfig {
     fn permits(&self, addr: SocketAddr) -> bool {
-        addr.port() == self.udp_mux_port && self.advertised_ips.contains(&addr.ip())
+        addr.port() == self.udp_mux_port && self.advertised_ips.contains(&addr.ip().to_canonical())
     }
 }
 
@@ -48,20 +51,28 @@ impl Drop for TurnService {
 }
 impl TurnService {
     pub async fn bind(ip: IpAddr, mut cfg: TurnConfig) -> io::Result<Self> {
+        normalize_ips(&mut cfg.advertised_ips)?;
+        let ip = if ip.is_unspecified() {
+            wildcard(&cfg.advertised_ips)
+        } else {
+            ip.to_canonical()
+        };
         if cfg.turn_secret.len() < 16
             || cfg.udp_mux_port == 0
-            || cfg.advertised_ips.is_empty()
-            || cfg
-                .advertised_ips
-                .iter()
-                .any(|a| a.is_unspecified() || a.is_ipv4() != ip.is_ipv4())
+            || (!ip.is_unspecified()
+                && cfg
+                    .advertised_ips
+                    .iter()
+                    .any(|a| a.is_ipv4() != ip.is_ipv4()))
         {
             return Err(invalid("invalid TURN configuration"));
         }
-        let socket = UdpSocket::bind((ip, cfg.stun_turn_port)).await?;
+        let socket = UdpSocket::from_std(
+            bind_socket((ip, cfg.stun_turn_port).into(), socket2::Type::DGRAM)?.into(),
+        )?;
         cfg.stun_turn_port = socket.local_addr()?.port();
         let config = Arc::new(cfg);
-        let task = tokio::spawn(run(socket, config.clone()));
+        let task = tokio::spawn(run(socket, config.clone(), ip.is_ipv6()));
         Ok(Self { config, task })
     }
     pub fn credentials(&self, peer_id: &str, ttl_secs: u64) -> IceServerConfig {
@@ -111,12 +122,12 @@ pub fn generate_turn_credentials(
 
 const REALM: &str = "fluxrtc";
 
-async fn run(socket: UdpSocket, cfg: Arc<TurnConfig>) {
+async fn run(socket: UdpSocket, cfg: Arc<TurnConfig>, dual: bool) {
     let socket = Arc::new(socket);
     let mut sessions = JoinSet::new();
     let mut clients = HashMap::<SocketAddr, mpsc::Sender<Vec<u8>>>::new();
     let mut buf = vec![0; 65536];
-    let mut binding = TurnServer::new(Udp, socket.local_addr().unwrap(), REALM.into());
+    let mut bindings = HashMap::new();
     let start = Instant::now();
     loop {
         tokio::select! {
@@ -124,11 +135,16 @@ async fn run(socket: UdpSocket, cfg: Arc<TurnConfig>) {
                 clients.remove(&addr);
             }
             Ok((len, src)) = socket.recv_from(&mut buf) => {
+                let src = normalized(src);
                 let bytes = &buf[..len];
                 if bytes.starts_with(&[0, 1]) {
+                    let Some(ip) = local_ip(&cfg.advertised_ips, src.ip()) else { continue };
+                    let binding = bindings.entry(ip).or_insert_with(|| {
+                        TurnServer::new(Udp, (ip, cfg.stun_turn_port).into(), REALM.into())
+                    });
                     let tx = Transmit::new(bytes, Udp, src, binding.listen_address());
                     if let Some(reply) = binding.recv(tx, TurnTime::ZERO + start.elapsed()) {
-                        let _ = socket.send_to(&reply.build().data, src).await;
+                        let _ = socket.send_to(&reply.build().data, wire(src, dual)).await;
                     }
                     continue;
                 }
@@ -140,13 +156,14 @@ async fn run(socket: UdpSocket, cfg: Arc<TurnConfig>) {
                     }
                 } else if sessions.len() < 1024 && bytes.starts_with(&[0, 3])
                     && Message::from_bytes(bytes).is_ok() {
+                    let Some(ip) = local_ip(&cfg.advertised_ips, src.ip()) else { continue };
                     let (tx, rx) = mpsc::channel(256);
                     let _ = tx.try_send(bytes.to_vec());
                     clients.insert(src, tx);
                     let socket = socket.clone();
                     let cfg = cfg.clone();
                     sessions.spawn(async move {
-                        session(socket, cfg, src, rx).await;
+                        session(socket, cfg, src, rx, ip, dual).await;
                         src
                     });
                 }
@@ -161,10 +178,16 @@ struct Relay {
 }
 
 impl Relay {
-    async fn allocate(ip: IpAddr, family: AddressFamily) -> Result<Self, SocketAllocateError> {
-        if (family == AddressFamily::IPV4) != ip.is_ipv4() {
-            return Err(SocketAllocateError::AddressFamilyNotSupported);
-        }
+    async fn allocate(
+        ips: &[IpAddr],
+        local: IpAddr,
+        family: AddressFamily,
+    ) -> Result<Self, SocketAllocateError> {
+        // TURN allocation address family is independent of the control tuple.
+        let ip = std::iter::once(local)
+            .chain(ips.iter().copied())
+            .find(|ip| ip.is_ipv4() == (family == AddressFamily::IPV4))
+            .ok_or(SocketAllocateError::AddressFamilyNotSupported)?;
         let any = if ip.is_ipv4() {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         } else {
@@ -204,8 +227,9 @@ async fn session(
     cfg: Arc<TurnConfig>,
     client: SocketAddr,
     mut rx: mpsc::Receiver<Vec<u8>>,
+    ip: IpAddr,
+    dual: bool,
 ) {
-    let ip = cfg.advertised_ips[0];
     let local = SocketAddr::new(ip, cfg.stun_turn_port);
     let mut server = TurnServer::new(Udp, local, REALM.into());
     let mut relay: Option<Relay> = None;
@@ -225,8 +249,10 @@ async fn session(
             Ok((n, peer)) = async {
                 relay.as_ref().unwrap().socket.recv_from(&mut buf).await
             }, if relay.is_some() => {
-                if !cfg.permits(peer) { continue }
-                Some(Transmit::new(buf[..n].to_vec(), Udp, peer, relay.as_ref().unwrap().advertised))
+                let peer = normalized(peer);
+                let advertised = relay.as_ref().unwrap().advertised;
+                if !cfg.permits(peer) || peer.is_ipv4() != advertised.is_ipv4() { continue }
+                Some(Transmit::new(buf[..n].to_vec(), Udp, peer, advertised))
             }
         };
         if expires.is_some_and(|end| end <= unix())
@@ -240,12 +266,16 @@ async fn session(
             .map(|tx| tx.build())
         {
             if tx.from == local && tx.to == client {
-                let _ = control.send_to(&tx.data, client).await;
+                let _ = control.send_to(&tx.data, wire(client, dual)).await;
             } else if let Some(r) = &relay {
                 // This embedded relay only serves the SFU. Even an authenticated
                 // guest cannot use it to reach another port or an internal host.
-                if tx.from == r.advertised && cfg.permits(tx.to) {
-                    let _ = r.socket.send_to(&tx.data, tx.to).await;
+                let peer = normalized(tx.to);
+                if tx.from == r.advertised
+                    && peer.is_ipv4() == r.advertised.is_ipv4()
+                    && cfg.permits(peer)
+                {
+                    let _ = r.socket.send_to(&tx.data, peer).await;
                 }
             }
         }
@@ -262,12 +292,14 @@ async fn session(
                         if allocation_transport != Udp || relay.is_some() || expires.is_none() {
                             Err(SocketAllocateError::InsufficientCapacity)
                         } else {
-                            Relay::allocate(ip, family).await.map(|r| {
-                                let addr = r.advertised;
-                                buf.resize(65536, 0);
-                                relay = Some(r);
-                                addr
-                            })
+                            Relay::allocate(&cfg.advertised_ips, ip, family)
+                                .await
+                                .map(|r| {
+                                    let addr = r.advertised;
+                                    buf.resize(65536, 0);
+                                    relay = Some(r);
+                                    addr
+                                })
                         };
                     server.allocated_socket(
                         transport,
@@ -301,7 +333,7 @@ async fn session(
         }
         while let Some(tx) = server.poll_transmit(now) {
             if tx.to == client && tx.from == local {
-                let _ = control.send_to(&tx.data, client).await;
+                let _ = control.send_to(&tx.data, wire(client, dual)).await;
             }
         }
     }
@@ -310,13 +342,17 @@ async fn session(
 mod tests {
     use super::*;
     use turn_server_proto::types::{
-        attribute::{ChannelNumber, RequestedTransport, XorPeerAddress, XorRelayedAddress},
+        attribute::{
+            ChannelNumber, RequestedAddressFamily, RequestedTransport, XorPeerAddress,
+            XorRelayedAddress,
+        },
         channel::ChannelData,
         message::{ALLOCATE, CHANNEL_BIND, CREATE_PERMISSION},
         stun::{
-            attribute::{ErrorCode, Nonce, Realm},
+            attribute::{ErrorCode, Nonce, Realm, XorMappedAddress},
             message::{
                 IntegrityAlgorithm, MessageClass, MessageWrite, MessageWriteExt, MessageWriteVec,
+                BINDING,
             },
         },
         TurnCredentials,
@@ -338,8 +374,32 @@ mod tests {
     }
     #[tokio::test]
     async fn authenticated_turn_channel_round_trip_to_mux_only() {
-        let cfg = config();
-        let ip = cfg.advertised_ips[0];
+        let ip = config().advertised_ips[0];
+        let mux = crate::Mux::bind((ip, 0).into(), 1, |_, _, _, _| {})
+            .await
+            .unwrap();
+        let service = mux.turn(0, config().turn_secret).await.unwrap();
+        round_trip(&mux, &service, ip, 1).await;
+    }
+
+    #[tokio::test]
+    async fn dual_stack_turn_relay_and_advertised_allowlist() {
+        let cfg = crate::tests::multi_config(true);
+        let mux = crate::Mux::bind_config(cfg, |_, _, _, _| {}).await.unwrap();
+        let service = mux.turn(0, config().turn_secret).await.unwrap();
+        let urls = service.credentials("bob", 60).urls;
+        for &ip in mux.advertised_ips() {
+            assert!(service.config.permits((ip, mux.udp_port()).into()));
+            assert!(!service.config.permits((ip, mux.tcp_port()).into()));
+            let addr = SocketAddr::new(ip, service.port());
+            assert!(urls.contains(&format!("turn:{addr}?transport=udp")));
+            assert!(urls.contains(&format!("stun:{addr}")));
+        }
+        round_trip(&mux, &service, Ipv4Addr::LOCALHOST.into(), 1).await;
+        round_trip(&mux, &service, Ipv6Addr::LOCALHOST.into(), 2).await;
+    }
+
+    async fn round_trip(mux: &crate::Mux, service: &TurnService, ip: IpAddr, slot: u32) {
         use crate::tests::{check, peer};
         use fluxrtc_proto::{PeerKey, RoomKey};
         use str0m::{
@@ -347,12 +407,9 @@ mod tests {
             media::{Direction, MediaKind},
         };
         use tokio::time::timeout;
-        let mux = crate::Mux::bind((ip, 0).into(), 1, |_, _, _, _| {})
-            .await
-            .unwrap();
-        let service = mux.turn(0, cfg.turn_secret).await.unwrap();
+
         let room = RoomKey::new(0, 1);
-        let key = PeerKey::new(1, 1);
+        let key = PeerKey::new(slot, 1);
         let (_, offer) = peer(3, false, false)
             .offer(MediaKind::Audio, Direction::SendOnly, "mic".into())
             .unwrap();
@@ -369,6 +426,20 @@ mod tests {
         let socket = UdpSocket::bind((ip, 0)).await.unwrap();
         socket.connect((ip, service.port())).await.unwrap();
         let mut buf = [0; 2048];
+        let probe = Message::builder_request(BINDING, MessageWriteVec::new()).finish();
+        socket.send(&probe).await.unwrap();
+        let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = Message::from_bytes(&buf[..n]).unwrap();
+        assert_eq!(
+            response
+                .attribute::<XorMappedAddress>()
+                .unwrap()
+                .addr(response.transaction_id()),
+            socket.local_addr().unwrap()
+        );
         let initial = Message::builder_request(ALLOCATE, MessageWriteVec::new()).finish();
         socket.send(&initial).await.unwrap();
         let n = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf))
@@ -389,6 +460,10 @@ mod tests {
         req.add_attribute(&Username::new(&user).unwrap()).unwrap();
         req.add_attribute(&RequestedTransport::new(RequestedTransport::UDP))
             .unwrap();
+        if ip.is_ipv6() {
+            req.add_attribute(&RequestedAddressFamily::new(AddressFamily::IPV6))
+                .unwrap();
+        }
         req.add_message_integrity(&cred.clone().into(), IntegrityAlgorithm::Sha1)
             .unwrap();
         socket.send(&req.finish()).await.unwrap();
@@ -403,10 +478,18 @@ mod tests {
             .attribute::<XorRelayedAddress>()
             .unwrap()
             .addr(response.transaction_id());
+        assert_eq!(relay.ip(), ip);
         let forbidden = UdpSocket::bind((ip, 0)).await.unwrap();
-        let wrong_ip = SocketAddr::new([127, 0, 0, 2].into(), mux.addr().port());
+        let wrong_ip = SocketAddr::new(
+            if ip.is_ipv4() {
+                [127, 0, 0, 2].into()
+            } else {
+                "2001:db8::2".parse().unwrap()
+            },
+            mux.udp_port(),
+        );
         for (channel, target) in [
-            (0x4000, mux.addr()),
+            (0x4000, SocketAddr::new(ip, mux.udp_port())),
             (0x4001, forbidden.local_addr().unwrap()),
             (0x4002, wrong_ip),
         ] {

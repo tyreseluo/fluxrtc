@@ -1,6 +1,11 @@
 //! Room-sharded ICE-lite WebRTC transport. The application owns policy and
 //! assigns unique generational peer slots within a shard.
 //!
+//! [Mux::bind_config] and [Mux::bind_config_with] listen on wildcard sockets
+//! while advertising one or more ICE addresses. Forward UDP and passive TCP
+//! ports unchanged through any NAT. [Mux::bind] and [Mux::bind_with] retain
+//! their single-interface, shared-port behavior.
+//!
 //! Use [Mux::bind_with] to construct an independent router per worker. Use
 //! [Mux::call] for signaling, [Shard::join] to allocate a peer and
 //! [Shard::with_peer] to apply an offer/answer. After each negotiation, call
@@ -27,7 +32,7 @@ pub mod spsc;
 pub mod timers;
 pub mod turn;
 pub use arena::{PacketArena, PacketLease};
-pub use mux::{Mux, Shard};
+pub use mux::{Mux, MuxConfig, Shard};
 pub use peer::{Binding, Inbound, Network, Peer, PeerEvent, SequenceMapper};
 pub use scheduler::{Priority, SendQueue};
 
