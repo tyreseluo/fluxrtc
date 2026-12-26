@@ -345,7 +345,7 @@ impl<B: MediaBackend> Room<B> {
             self_peer_id: id.into(),
             participants,
         })?;
-        self.backend.joined(&peer.summary);
+        self.backend.joined(&peer.summary)?;
         self.broadcast(Event::PeerJoined {
             participant: peer.summary.clone(),
         });

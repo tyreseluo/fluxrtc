@@ -8,6 +8,8 @@ mod backend;
 mod config;
 mod mids;
 mod rooms;
+mod sfu_backend;
+pub use sfu_backend::{LiveSfuBackend, TapStats};
 mod whisper;
 mod ws;
 
@@ -122,6 +124,9 @@ impl<B: MediaBackend> FluxServer<B> {
             config,
             factory: Box::new(factory),
         }))
+    }
+    pub fn config(&self) -> &ServerConfig {
+        &self.0.config
     }
     pub fn now_us(&self) -> u64 {
         self.0.base_us + self.0.started.elapsed().as_micros() as u64

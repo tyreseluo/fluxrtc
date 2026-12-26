@@ -58,20 +58,7 @@ impl<B: MediaBackend> Room<B> {
                 }
                 Ok(())
             }
-            Client::RequestWhisperGrant {
-                request_id,
-                dedicated_mid,
-                target_agent_ids,
-                ttl_ms,
-            } => self.request(
-                id,
-                request_id,
-                dedicated_mid,
-                target_agent_ids,
-                ttl_ms,
-                signer,
-                now,
-            ),
+            Client::RequestWhisperGrant { .. } => self.request(id, msg, signer, now),
             Client::ActivateWhisperTrack {
                 request_id,
                 dedicated_mid,
@@ -191,7 +178,12 @@ pub(crate) async fn serve<B: MediaBackend>(server: FluxServer<B>, mut socket: We
             biased;
             _ = &mut conn.closed => break,
             _ = timer.tick() => {
-                if conn.handle.access(|_, _| Ok(())).is_err() {
+                if conn.handle.access(|room, now| {
+                    for effect in room.backend.feedback() {
+                        let _ = room.emit(effect, now);
+                    }
+                    Ok(())
+                }).is_err() {
                     break;
                 }
             }

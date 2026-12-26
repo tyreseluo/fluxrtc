@@ -12,7 +12,12 @@ fn main() -> std::io::Result<()> {
         .block_on(async move {
             let listener = TcpListener::bind(config.listen).await?;
             config.listen = listener.local_addr()?;
-            eprintln!("fluxrtcd listening on {}", config.listen);
-            axum::serve(listener, FluxServer::new(config).router()).await
+            let server = FluxServer::bind_live(config).await?;
+            let cfg = server.config();
+            eprintln!(
+                "fluxrtcd HTTP {} media UDP/TCP {} TURN {}",
+                cfg.listen, cfg.udp_mux_port, cfg.stun_turn_port
+            );
+            axum::serve(listener, server.router()).await
         })
 }
