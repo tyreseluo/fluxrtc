@@ -1,5 +1,5 @@
 //! Single-threaded process. No instrumentation in the timing binary.
-use fluxrtc_bench::route::{run, Dense, RouteTarget};
+use fluxrtc_bench::route::{run, Production, RouteTarget};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     hint::black_box,
@@ -50,12 +50,14 @@ fn positive_control() {
 fn main() {
     positive_control();
     for n in [1, 8, 32, 128] {
-        let mut target = Dense::new(n);
+        let mut target = Production::new(n);
         run(&mut target, 10000);
         let before = target.counters().0;
+        let initial = target.checksums().to_vec();
         reset();
         let checksum = run(&mut target, 1_000_000);
         let counts = [&CALLS, &BYTES, &REALLOC, &FREE].map(|a| a.load(Relaxed));
+        fluxrtc_bench::route::verify_egress(&initial, target.checksums(), 1_000_000);
         let (sent, dropped, outstanding) = target.counters();
         assert_eq!(counts, [0; 4]);
         assert_eq!(
@@ -66,7 +68,7 @@ fn main() {
             "{}",
             serde_json::json!({
                 "suite": "alloc",
-                "engine": "dense-reference",
+                "engine": "FluxRTC Router + PacketArena",
                 "status": "measured",
                 "fanout": n,
                 "inputs": 1000000,

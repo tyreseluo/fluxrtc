@@ -29,6 +29,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_media_engine(media)
         .with_setting_engine(settings)
         .build();
+    // Lifecycle mode creates the same single static-track room through HTTP.
+    let mut request = None;
+    if let Ok(addr) = std::env::var("FLUX_BENCH_HTTP") {
+        let listener = std::net::TcpListener::bind(addr)?;
+        for client in listener.incoming() {
+            let mut stream = client?;
+            let mut headers = io::BufReader::new(&stream).lines();
+            let method = headers.next().unwrap()?;
+            for h in headers {
+                if h?.is_empty() {
+                    break;
+                }
+            }
+            if method.starts_with("POST /rooms ") {
+                request = Some(stream);
+                break;
+            }
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+            )?;
+        }
+    }
+    let started = std::time::Instant::now();
     let track = Arc::new(TrackLocalStaticRTP::new(
         RTCRtpCodecCapability {
             mime_type: MIME_TYPE_OPUS.into(),
@@ -41,6 +64,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     let shared = Arc::new(Mutex::new(track.clone()));
     let mut peers = Vec::new();
+    if let Some(mut stream) = request {
+        let body = serde_json::json!({"spawn_us":started.elapsed().as_secs_f64()*1e6}).to_string();
+        write!(
+            stream,
+            "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )?;
+    }
     println!("ready");
     for line in io::stdin().lock().lines() {
         let offer: String = serde_json::from_str(&line?)?;

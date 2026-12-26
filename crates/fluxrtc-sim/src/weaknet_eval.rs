@@ -65,7 +65,16 @@ pub fn audio(profile: Profile, seed: u64, dir: Direction, copies: usize, frames:
             }
         }
     };
+    let legs = frames
+        + if matches!(dir, Direction::Both) {
+            arrivals.len()
+        } else {
+            0
+        };
     for (at, i, size) in arrivals {
+        if matches!(dir, Direction::Both) {
+            bytes += size;
+        }
         let arrival = if matches!(dir, Direction::Up) {
             Some(at)
         } else {
@@ -83,7 +92,7 @@ pub fn audio(profile: Profile, seed: u64, dir: Direction, copies: usize, frames:
         gap_pct: pct(frames - received),
         repaired_pct: pct(repaired),
         actual_loss_pct: pct(frames - delivered),
-        overhead_pct: pct(bytes - 120 * frames) / 120.,
+        overhead_pct: (bytes - 120 * legs) as f64 * 100. / (120 * legs) as f64,
         late_pct: pct(late),
         received,
         repaired,
@@ -111,7 +120,7 @@ pub struct Recovery {
     pub catchup_ms: Option<u64>,
 }
 /// 30 fps, 2s GOP. Cache hits replay at twice real time. A lost IDR
-/// requires a new PLI (250ms minimum spacing). Model at frame granularity.
+/// requires a new PLI (300ms minimum spacing). Model at frame granularity.
 pub fn video(p: Profile, seed: u64, phase_ms: u32, cache: Cache) -> Recovery {
     assert!(phase_ms < 2000);
     let (first, live, pli) = recover(p, seed, phase_ms, cache, false);
@@ -197,7 +206,7 @@ fn recover(
         if live.is_some() {
             break;
         }
-        now = now.saturating_add_us(250000).max(end);
+        now = now.saturating_add_us(300000).max(end);
     }
     (first, live, pli)
 }
@@ -252,5 +261,22 @@ mod tests {
             assert!(b.pli);
             assert_eq!(b.first_ms, Some(120));
         }
+    }
+}
+
+#[test]
+fn both_counts_only_forwarded_datagrams() {
+    let p = Profile {
+        loss: 0.,
+        burst: 8,
+        rtt_ms: 20,
+        jitter_ms: 0,
+        bps: 10_000_000,
+    };
+    for copies in 1..=3 {
+        let a = audio(p, 42, Direction::Both, copies, 100);
+        let b = audio(p, 42, Direction::Down, copies, 100);
+        assert_eq!(a.wire_bytes, b.wire_bytes * 2);
+        assert_eq!(a.overhead_pct, b.overhead_pct);
     }
 }

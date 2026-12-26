@@ -1,4 +1,4 @@
-//! Reference adapters only. Timing and allocation probes run in separate processes.
+//! Production adapters. Timing and allocation probes run in separate processes.
 #![forbid(unsafe_code)]
 pub use fluxrtc_proto;
 pub mod route;
