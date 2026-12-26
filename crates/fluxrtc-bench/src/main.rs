@@ -251,7 +251,7 @@ fn main() {
             }
             if suite("A") && stack == "livekit" {
                 let (row, hist) = livekit::run(a.workers[0], pulses, None);
-                report.row("A2", "LiveKit 1.14.1 SDK + IPC", row, hist);
+                report.row("A2-ipc", "LiveKit 1.14.1 SDK + IPC", row, hist);
             }
             if suite("B") && (native || stack == "naive") {
                 for n in [1, 8, 32, 128] {
@@ -302,10 +302,32 @@ fn main() {
                         };
                         measured = true;
                         if suite("C") {
-                            report.row("C-media",engine,json!({"workers":workers,"fanout":n,"peers":n+1,"idle_mib":row["idle_rss_kib"].as_f64().unwrap()/1024.,"active_mib":row["active_rss_kib"].as_f64().unwrap()/1024.,"join_first_ms":row["join_first_ms"],"profile":row["profile"]}),vec![]);
+                            report.row(
+                                "C-media",
+                                engine,
+                                json!({
+                                "workers":workers, "fanout":n, "peers":n+1,
+                                "idle_mib":row["idle_rss_kib"].as_f64().unwrap()/1024.,
+                                "active_mib":row["active_rss_kib"].as_f64().unwrap()/1024.,
+                                "group_setup_ms":row["group_setup_ms"],
+                                "cold_group_setup_ms":row["cold_group_setup_ms"],
+                                "peer_join_to_first_media_ms":row["peer_join_to_first_media_ms"],
+                                "profile":row["profile"]
+                                }),
+                                vec![],
+                            );
                         }
                         if suite("B") {
-                            report.row("B2", engine, row, hist);
+                            report.row(
+                                if stack == "livekit" {
+                                    "B2-sdk-pcm"
+                                } else {
+                                    "B2"
+                                },
+                                engine,
+                                row,
+                                hist,
+                            );
                         }
                     }
                     assert!(

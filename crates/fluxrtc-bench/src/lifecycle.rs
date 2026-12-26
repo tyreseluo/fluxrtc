@@ -1,5 +1,5 @@
-//! Same loopback HTTP readiness probe for three release binaries. The stock
-//! fluxrtcd has a signaling backend only, so media is reported separately.
+//! Same loopback HTTP readiness probe for three release binaries. The live
+//! fluxrtcd binds ephemeral media ports. B2 measures standalone media processes.
 use crate::{adapters::livekit, voice::rss};
 use fluxrtc_server::{CreateRoomRequest, FluxServer, ServerConfig};
 use serde_json::{json, Value};
@@ -35,7 +35,18 @@ pub fn spawn(engine: &str, workers: usize) -> Value {
     let (mut cmd, health, path, body, token) = match engine {
         "fluxrtc" => {
             let mut cmd = Command::new("target/release/fluxrtcd");
-            cmd.args(["--listen", &addr, "--workers", &workers.to_string()]);
+            cmd.args([
+                "--listen",
+                &addr,
+                "--workers",
+                &workers.to_string(),
+                "--udp-mux-port",
+                "0",
+                "--ice-tcp-port",
+                "0",
+                "--stun-turn-port",
+                "0",
+            ]);
             (
                 cmd,
                 "/healthz",
