@@ -22,6 +22,7 @@ pub enum TurnError {
 struct Clock {
     id: AtomicU64,
     closed: AtomicBool,
+    ducked: AtomicBool,
     notify: Notify,
 }
 
@@ -30,7 +31,6 @@ struct Clock {
 pub struct TurnToken {
     clock: Arc<Clock>,
     id: TurnId,
-    ducked: Arc<AtomicBool>,
 }
 impl TurnToken {
     pub fn id(&self) -> TurnId {
@@ -41,9 +41,10 @@ impl TurnToken {
             && self.clock.id.load(Ordering::Acquire) == self.id.0
     }
     pub fn duck_gain(&self) -> f32 {
+        let ducked = self.clock.ducked.load(Ordering::Acquire);
         if !self.is_current() {
             0.
-        } else if self.ducked.load(Ordering::Acquire) {
+        } else if ducked {
             0.15
         } else {
             1.
@@ -96,16 +97,13 @@ impl BargeInController {
         let clock = Arc::new(Clock {
             id: AtomicU64::new(turn.0),
             closed: AtomicBool::new(false),
+            ducked: AtomicBool::new(false),
             notify: Notify::new(),
         });
         Self {
             room: room.into(),
             owner: owner.into(),
-            token: TurnToken {
-                clock,
-                id: turn,
-                ducked: Default::default(),
-            },
+            token: TurnToken { clock, id: turn },
         }
     }
     pub fn token(&self) -> TurnToken {
@@ -115,12 +113,12 @@ impl BargeInController {
         self.token.id
     }
     pub fn set_ducked(&self, ducked: bool) {
-        self.token.ducked.store(ducked, Ordering::Release);
+        self.token.clock.ducked.store(ducked, Ordering::Release);
     }
     pub fn duck_gain(&self) -> f32 {
         self.token.duck_gain()
     }
-    pub fn interrupt(&mut self, reason: BargeInReason, now: Tick) -> BargeInNotice {
+    pub(crate) fn advance(&mut self, revoke: bool) -> TurnId {
         let cancelled_turn = self.token.id;
         let next_turn = TurnId(
             cancelled_turn
@@ -129,12 +127,17 @@ impl BargeInController {
                 .expect("turn generation exhausted"),
         );
         self.token.clock.id.store(next_turn.0, Ordering::Release);
-        if reason == BargeInReason::ScopeRevoked {
+        if revoke {
             self.token.clock.closed.store(true, Ordering::Release);
         }
         self.token.clock.notify.notify_waiters();
         self.token.id = next_turn;
-        self.token.ducked = Default::default();
+        self.set_ducked(false);
+        next_turn
+    }
+    pub fn interrupt(&mut self, reason: BargeInReason, now: Tick) -> BargeInNotice {
+        let cancelled_turn = self.token.id;
+        let next_turn = self.advance(reason == BargeInReason::ScopeRevoked);
         BargeInNotice {
             room_id: self.room.clone(),
             owner_peer_id: self.owner.clone(),

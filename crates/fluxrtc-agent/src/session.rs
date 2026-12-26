@@ -32,6 +32,7 @@ impl Presence {
         Ok(AwakeGuard(self.0.clone(), turn.0))
     }
 }
+#[derive(Clone)]
 pub(crate) struct AwakeGuard(Arc<AtomicU64>, u64);
 impl Drop for AwakeGuard {
     fn drop(&mut self) {
@@ -57,6 +58,7 @@ pub struct AgentSession {
     pacer: PacedAudioInjector,
     presence: Presence,
     candidate: Option<PcmFrame10ms>,
+    response_started: bool,
 }
 
 impl AgentSession {
@@ -75,6 +77,7 @@ impl AgentSession {
             pacer,
             presence: Default::default(),
             candidate: None,
+            response_started: false,
         })
     }
     pub fn key(&self) -> StreamKey {
@@ -99,20 +102,49 @@ impl AgentSession {
             self.pacer.set_ducked(false);
         }
     }
+    /// Rotate even on normal completion. Call after the last playback
+    /// packet, before attaching the capture bus for the following turn.
+    pub fn finish_turn(&mut self) -> crate::TurnId {
+        let next = self.pacer.finish_turn();
+        self.reset_capture();
+        next
+    }
+
+    fn reset_capture(&mut self) {
+        self.presence.0.store(0, Ordering::Release);
+        self.response_started = false;
+        self.turns = TurnDetector::default();
+        self.vad = VadEngine::default();
+        self.candidate = None;
+        if self.pacer.token_ref().is_current() {
+            self.ring.reset(self.key, self.pacer.turn_id());
+        } else {
+            self.ring.revoke();
+        }
+    }
+
+    pub(crate) fn begin_response(&mut self) -> Result<AwakeGuard, TurnError> {
+        if !self.pacer.token_ref().is_current() {
+            return Err(TurnError::Cancelled);
+        }
+        if self.presence.mode() == AgentPresenceMode::AwakenedAdvisor {
+            return Err(TurnError::Full);
+        }
+        // A backend can finish independently, e.g. on a provider error.
+        if self.response_started {
+            self.finish_turn();
+        }
+        let guard = self.presence.awaken(self.pacer.turn_id())?;
+        self.response_started = true;
+        Ok(guard)
+    }
+
     pub fn revoke(&mut self, now: Tick) -> BargeInNotice {
         self.cancel(BargeInReason::ScopeRevoked, now)
     }
     pub fn cancel(&mut self, reason: BargeInReason, now: Tick) -> BargeInNotice {
         let notice = self.pacer.interrupt(reason, now);
-        self.presence.0.store(0, Ordering::Release);
-        self.turns = TurnDetector::default();
-        self.vad = VadEngine::default();
-        self.candidate = None;
-        if reason == BargeInReason::ScopeRevoked {
-            self.ring.revoke();
-        } else {
-            self.ring.reset(self.key, notice.next_turn);
-        }
+        self.reset_capture();
         notice
     }
 
@@ -128,11 +160,13 @@ impl AgentSession {
         if !self.key.matches(&frame) {
             return Err(TurnError::WrongStream);
         }
-        if !self.token().is_current() || frame.turn_id != self.pacer.turn_id() {
+        let token = self.pacer.token_ref();
+        if !token.is_current() || frame.turn_id != token.id() {
             return Err(TurnError::Cancelled);
         }
         let vad = self.vad.push(&frame);
-        let step = self.turns.step(vad, partial, now);
+        let pts = Tick(frame.pts_us);
+        let step = self.turns.step(vad, partial, pts);
         if !vad.active {
             self.candidate = None;
         }
@@ -156,10 +190,15 @@ impl AgentSession {
                     .pacer
                     .interrupt(BargeInReason::NearEndSpeechDetected, now);
                 self.presence.0.store(0, Ordering::Release);
+                self.response_started = false;
                 self.ring.reset(self.key, n.next_turn);
                 // Only the confirmed near-end utterance crosses this cut.
                 // Never retag background history or model-produced audio.
-                if let Some(first) = self.candidate.take() {
+                if let Some(first) = self
+                    .candidate
+                    .take()
+                    .filter(|f| crate::turn::consecutive(Tick(f.pts_us), pts))
+                {
                     emit(PcmFrame10ms {
                         turn_id: n.next_turn,
                         ..first

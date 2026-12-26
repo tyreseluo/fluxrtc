@@ -1,7 +1,7 @@
 //! One bounded queue per authorized source and plane. Neither endpoint
 //! implements Clone and both operations require exclusive endpoint access.
 use crate::{PcmFrame10ms, StreamKey, TurnId};
-use crossbeam_queue::ArrayQueue;
+use fluxrtc_proto::PCM_16K_10MS_SAMPLES;
 use fluxrtc_proto::{
     IngressPacketRef, MediaKind, PeerKey, RoomKey, ScopedAudioTap, SendOutcome, VoiceScope,
 };
@@ -10,66 +10,151 @@ use std::sync::{
     Arc,
 };
 
+// The producer alone publishes ready=true and the consumer alone releases
+// ready=false during normal operation. Acquire/release transfers ownership
+// of all 40 words at once. There are no CAS retries, even at capacity one.
+#[repr(align(128))]
+struct Slot {
+    ready: AtomicBool,
+    pts: AtomicU64,
+    words: [AtomicU64; PCM_16K_10MS_SAMPLES / 4],
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            ready: AtomicBool::new(false),
+            pts: AtomicU64::new(0),
+            words: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    fn clear(&self) {
+        self.pts.store(0, Ordering::Relaxed);
+        for word in &self.words {
+            word.store(0, Ordering::Relaxed);
+        }
+        self.ready.store(false, Ordering::Release);
+    }
+}
+
 struct Bus {
-    frames: ArrayQueue<PcmFrame10ms>,
+    slots: Box<[Slot]>,
     key: StreamKey,
     turn: TurnId,
     revoked: AtomicBool,
     gaps: AtomicU64,
 }
-pub struct AudioProducer(Arc<Bus>);
-pub struct AudioConsumer(Arc<Bus>);
+
+pub struct AudioProducer {
+    bus: Arc<Bus>,
+    write: usize,
+}
+pub struct AudioConsumer {
+    bus: Arc<Bus>,
+    read: usize,
+}
 
 /// Allocate on the control thread. A zero capacity is a configuration error.
 pub fn audio_bus(key: StreamKey, turn: TurnId, capacity: usize) -> (AudioProducer, AudioConsumer) {
+    assert!(capacity > 0, "audio bus needs at least one slot");
     let bus = Arc::new(Bus {
-        frames: ArrayQueue::new(capacity),
+        slots: (0..capacity).map(|_| Slot::new()).collect(),
         key,
         turn,
         revoked: AtomicBool::new(false),
         gaps: AtomicU64::new(0),
     });
-    (AudioProducer(bus.clone()), AudioConsumer(bus))
+    (
+        AudioProducer {
+            bus: bus.clone(),
+            write: 0,
+        },
+        AudioConsumer { bus, read: 0 },
+    )
 }
 
 impl AudioProducer {
-    /// Drop incoming on overflow. No wait, heap allocation or retry loop.
+    /// Drop incoming on overflow. Work is bounded by one fixed PCM block.
     pub fn try_push_frame(&mut self, frame: PcmFrame10ms) -> SendOutcome {
-        let b = &self.0;
+        let b = &self.bus;
         if !b.key.matches(&frame) || b.revoked.load(Ordering::Acquire) {
             return SendOutcome::ScopeRevoked;
         }
         if frame.turn_id != b.turn {
             return SendOutcome::Expired;
         }
-        if b.frames.push(frame).is_err() {
-            b.gaps.fetch_add(1, Ordering::Relaxed);
+        let slot = &b.slots[self.write];
+        if slot.ready.load(Ordering::Acquire) {
+            // Only this endpoint writes the counter.
+            let n = b.gaps.load(Ordering::Relaxed);
+            b.gaps.store(n.saturating_add(1), Ordering::Relaxed);
             return SendOutcome::QueueFull;
         }
+        slot.pts.store(frame.pts_us, Ordering::Relaxed);
+        for (word, &[a, b, c, d]) in slot.words.iter().zip(frame.samples.as_chunks::<4>().0) {
+            let bits = u64::from(a as u16)
+                | (u64::from(b as u16) << 16)
+                | (u64::from(c as u16) << 32)
+                | (u64::from(d as u16) << 48);
+            word.store(bits, Ordering::Relaxed);
+        }
+        slot.ready.store(true, Ordering::Release);
         if b.revoked.load(Ordering::Acquire) {
-            // Revoke may already have finished draining before this push.
-            // No second producer can enqueue after the terminal flag.
-            b.frames.pop();
+            slot.clear();
             return SendOutcome::ScopeRevoked;
+        }
+        self.write += 1;
+        if self.write == b.slots.len() {
+            self.write = 0;
         }
         SendOutcome::Queued
     }
     pub fn gap_frames(&self) -> u64 {
-        self.0.gaps.load(Ordering::Relaxed)
+        self.bus.gaps.load(Ordering::Relaxed)
     }
 }
 
 impl AudioConsumer {
     pub fn gap_frames(&self) -> u64 {
-        self.0.gaps.load(Ordering::Relaxed)
+        self.bus.gaps.load(Ordering::Relaxed)
     }
     pub fn try_pop_frame(&mut self) -> Option<PcmFrame10ms> {
-        let frame = self.0.frames.pop()?;
-        (!self.0.revoked.load(Ordering::Acquire)).then_some(frame)
+        let b = &self.bus;
+        let slot = &b.slots[self.read];
+        if b.revoked.load(Ordering::Acquire) || !slot.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut frame = PcmFrame10ms {
+            source_peer: b.key.source,
+            scope_epoch: b.key.epoch,
+            is_private: b.key.private,
+            turn_id: b.turn,
+            pts_us: slot.pts.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+        for (word, samples) in slot.words.iter().zip(frame.samples.as_chunks_mut::<4>().0) {
+            let bits = word.load(Ordering::Relaxed);
+            *samples = [
+                bits as i16,
+                (bits >> 16) as i16,
+                (bits >> 32) as i16,
+                (bits >> 48) as i16,
+            ];
+        }
+        slot.ready.store(false, Ordering::Release);
+        self.read += 1;
+        if self.read == b.slots.len() {
+            self.read = 0;
+        }
+        Some(frame)
     }
     pub fn revoke(&mut self) {
-        self.0.revoked.store(true, Ordering::Release);
-        while self.0.frames.pop().is_some() {}
+        if !self.bus.revoked.swap(true, Ordering::AcqRel) {
+            for slot in &self.bus.slots {
+                slot.clear();
+            }
+        }
     }
 }
 impl Drop for AudioConsumer {
@@ -116,7 +201,7 @@ where
     Frames: IntoIterator<Item = PcmFrame10ms>,
 {
     fn try_tap_audio(&mut self, target: PeerKey, p: &IngressPacketRef<'_>) -> SendOutcome {
-        let bus = &self.producer.0;
+        let bus = &self.producer.bus;
         if p.room != self.room
             || target != self.recipient
             || p.publisher != bus.key.source

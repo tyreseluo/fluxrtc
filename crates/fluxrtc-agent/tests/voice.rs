@@ -38,7 +38,7 @@ fn deadline() -> Instant {
 
 #[tokio::test]
 async fn bounded_echo_is_full_duplex_and_rejects_cross_scope_input() {
-    let s = session();
+    let mut s = session();
     let mut client = s
         .awaken(EchoPassthroughVoiceBackend, deadline(), 1)
         .unwrap();
@@ -48,18 +48,15 @@ async fn bounded_echo_is_full_duplex_and_rejects_cross_scope_input() {
         ..frame
     };
     assert_eq!(
-        client.try_send(VoiceInput::Audio(Box::new(private))),
+        client.try_send(VoiceInput::Audio(private)),
         Err(TurnError::WrongStream)
     );
-    client.try_send(VoiceInput::Audio(Box::new(frame))).unwrap();
+    client.try_send(VoiceInput::Audio(frame)).unwrap();
     assert_eq!(
         client.try_send(VoiceInput::Text("x".into())),
         Err(TurnError::Full)
     );
-    assert_eq!(
-        client.recv().await.unwrap(),
-        VoiceOutput::Audio(Box::new(frame))
-    );
+    assert_eq!(client.recv().await.unwrap(), VoiceOutput::Audio(frame));
     client.try_send(VoiceInput::Text("hello".into())).unwrap();
     assert_eq!(
         client.recv().await.unwrap(),
@@ -73,7 +70,7 @@ async fn bounded_echo_is_full_duplex_and_rejects_cross_scope_input() {
 
 #[tokio::test]
 async fn offline_advisor_can_draft_but_cannot_approve() {
-    let s = session();
+    let mut s = session();
     assert_eq!(s.presence().mode(), AgentPresenceMode::ShadowListener);
     let mut client = s.awaken(RuleAdvisorBackend, deadline(), 4).unwrap();
     assert_eq!(s.presence().mode(), AgentPresenceMode::AwakenedAdvisor);
@@ -151,7 +148,7 @@ async fn cancellation_wakes_old_and_late_waiters() {
 
 #[tokio::test]
 async fn voice_deadline_includes_idle_wait() {
-    let s = session();
+    let mut s = session();
     let mut c = s
         .awaken(
             EchoPassthroughVoiceBackend,
@@ -197,12 +194,13 @@ async fn near_end_speech_drops_pending_synthesis() {
         )
         .unwrap();
     let mut frame = audio(&s);
-    c.try_send(VoiceInput::Audio(Box::new(frame))).unwrap();
+    c.try_send(VoiceInput::Audio(frame)).unwrap();
     assert!(matches!(c.recv().await.unwrap(),VoiceOutput::Text(t) if t.contains("Hello")));
     s.set_tts_active(true);
     frame.samples[0..80].fill(-4000);
     frame.samples[80..].fill(4000);
     s.push_frame(frame, None, Tick(0), |_| {}).unwrap();
+    frame.pts_us = 10_000;
     let result = s.push_frame(frame, None, Tick(10_000), |_| {}).unwrap();
     assert_eq!(result.step, TurnStep::BargeInInterrupt);
     timeout(Duration::from_secs(1), dropped.notified())
@@ -220,9 +218,75 @@ impl RealtimeVoiceBackend for FailedProvider {
 
 #[tokio::test]
 async fn backend_errors_reach_the_host_and_release_presence() {
-    let s = session();
+    let mut s = session();
     let mut c = s.awaken(FailedProvider, deadline(), 1).unwrap();
     assert_eq!(c.recv().await, Err(TurnError::WrongStream));
     assert_eq!(c.recv().await, Err(TurnError::Closed));
     assert_eq!(s.presence().mode(), AgentPresenceMode::ShadowListener);
+}
+
+fn response(turn_id: TurnId) -> PacedAudioChunk {
+    PacedAudioChunk {
+        room_id: "room".into(),
+        source_agent_id: "bot".into(),
+        target_scope: VoiceScope::Public,
+        turn_id,
+        codec: CodecKind::Opus,
+        samples_per_frame: 960,
+        payload: vec![42],
+    }
+}
+
+#[tokio::test]
+async fn normal_finish_rejects_lingering_audio_after_rewake() {
+    let mut s = session();
+    let mut client = s
+        .awaken(EchoPassthroughVoiceBackend, deadline(), 2)
+        .unwrap();
+    let producer = s.injector().producer();
+    let prev = s.token();
+    producer.try_push_chunk(response(prev.id())).unwrap();
+    let issued = s.poll_audio(Tick::ZERO).unwrap();
+    producer.try_push_chunk(response(prev.id())).unwrap();
+    let next = s.finish_turn();
+    assert_eq!(next, TurnId(2));
+    assert!(!prev.is_current());
+    assert!(issued.playback().is_none());
+    assert_eq!(s.injector().queued(), 0);
+    let mut new = s
+        .awaken(EchoPassthroughVoiceBackend, deadline(), 1)
+        .unwrap();
+    assert_eq!(client.recv().await, Err(TurnError::Cancelled));
+    drop(client);
+    assert_eq!(s.presence().mode(), AgentPresenceMode::AwakenedAdvisor);
+    assert_eq!(
+        producer.try_push_chunk(response(prev.id())),
+        Err(PaceError::StaleTurn)
+    );
+    assert_eq!(
+        producer.try_push_chunk(response(next)),
+        Err(PaceError::StaleTurn)
+    );
+    s.injector()
+        .producer()
+        .try_push_chunk(response(next))
+        .unwrap();
+    new.try_send(VoiceInput::Audio(audio(&s))).unwrap();
+    assert_eq!(new.recv().await.unwrap(), VoiceOutput::Audio(audio(&s)));
+}
+
+#[tokio::test]
+async fn client_drop_then_immediate_rewake_also_rotates() {
+    let mut s = session();
+    let client = s.awaken(RuleAdvisorBackend, deadline(), 2).unwrap();
+    let tx = s.injector().producer();
+    drop(client);
+    let _new = s.awaken(RuleAdvisorBackend, deadline(), 2).unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(s.presence().mode(), AgentPresenceMode::AwakenedAdvisor);
+    assert_eq!(s.token().id(), TurnId(2));
+    assert_eq!(
+        tx.try_push_chunk(response(TurnId(1))),
+        Err(PaceError::StaleTurn)
+    );
 }

@@ -12,13 +12,13 @@ pub struct VadDecision {
 }
 pub struct VadEngine {
     floor: f32,
-    hangover: u8,
+    speech_until_us: u64,
 }
 impl Default for VadEngine {
     fn default() -> Self {
         Self {
             floor: 48.,
-            hangover: 0,
+            speech_until_us: 0,
         }
     }
 }
@@ -45,20 +45,17 @@ impl VadEngine {
         // Reject DC, Nyquist clicks and high-crossing broadband hiss.
         let active = (1..=68).contains(&crossings) && rms > (self.floor * 2.6).max(150.);
         if active {
-            self.hangover = 8;
-        } else {
-            self.hangover = self.hangover.saturating_sub(1);
-            if self.hangover == 0 {
-                let weight = if rms < self.floor { 0.15 } else { 0.035 };
-                self.floor = (self.floor + (rms - self.floor) * weight).clamp(20., 2000.);
-            }
+            self.speech_until_us = frame.pts_us.saturating_add(80_000);
+        } else if frame.pts_us >= self.speech_until_us {
+            let weight = if rms < self.floor { 0.15 } else { 0.035 };
+            self.floor = (self.floor + (rms - self.floor) * weight).clamp(20., 2000.);
         }
         VadDecision {
             rms,
             zero_crossings: crossings,
             noise_floor: self.floor,
             active,
-            speech: active || self.hangover > 0,
+            speech: active || frame.pts_us < self.speech_until_us,
         }
     }
 }

@@ -30,13 +30,21 @@ pub trait RealtimeVoiceBackend: Send + 'static {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline fixed PCM avoids allocation per block"
+)]
 pub enum VoiceInput {
-    Audio(Box<PcmFrame10ms>),
+    Audio(PcmFrame10ms),
     Text(String),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline fixed PCM avoids allocation per block"
+)]
 pub enum VoiceOutput {
-    Audio(Box<PcmFrame10ms>),
+    Audio(PcmFrame10ms),
     Text(String),
     Proposal(ActionDraft),
 }
@@ -118,6 +126,7 @@ pub struct VoiceClient {
     input: mpsc::Sender<VoiceInput>,
     output: mpsc::Receiver<Result<VoiceOutput, TurnError>>,
     worker: tokio::task::JoinHandle<()>,
+    _awake: crate::session::AwakeGuard,
 }
 impl VoiceClient {
     pub fn try_send(&self, msg: VoiceInput) -> Result<(), TurnError> {
@@ -151,7 +160,7 @@ impl AgentSession {
     /// Call within a Tokio runtime. The deadline covers the entire worker,
     /// including blocked sends, provider calls and idle waits.
     pub fn awaken(
-        &self,
+        &mut self,
         backend: impl RealtimeVoiceBackend,
         deadline: Instant,
         capacity: usize,
@@ -159,13 +168,16 @@ impl AgentSession {
         if !(1..=MAX_MESSAGES).contains(&capacity) {
             return Err(TurnError::TooLarge);
         }
+        if Instant::now() >= deadline {
+            return Err(TurnError::Deadline);
+        }
+        let awake = self.begin_response()?;
         let ctx = Context {
             key: self.key(),
             token: self.token(),
             deadline,
         };
-        ctx.check()?;
-        let awake = self.presence().awaken(ctx.token.id())?;
+
         let (input, rx) = mpsc::channel(capacity);
         let (tx, output) = mpsc::channel(capacity);
         let io = VoiceIo {
@@ -174,8 +186,9 @@ impl AgentSession {
             output: tx.clone(),
         };
         let token = ctx.token.clone();
+        let worker_guard = awake.clone();
         let worker = tokio::spawn(async move {
-            let _awake = awake;
+            let _awake = worker_guard;
             let run = async {
                 if let Err(error) = backend.run(io).await {
                     let _ = tx.send(Err(error)).await;
@@ -188,6 +201,7 @@ impl AgentSession {
             input,
             output,
             worker,
+            _awake: awake,
         })
     }
 }
@@ -258,7 +272,7 @@ impl<S: SttBackend + 'static, T: TtsBackend + 'static> RealtimeVoiceBackend
     async fn run(mut self, mut io: VoiceIo) -> Result<(), TurnError> {
         while let Some(input) = io.recv().await {
             let text = match input {
-                VoiceInput::Audio(frame) => match self.stt.transcribe(*frame).await? {
+                VoiceInput::Audio(frame) => match self.stt.transcribe(frame).await? {
                     Some(t) => t,
                     None => continue,
                 },

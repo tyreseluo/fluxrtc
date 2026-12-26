@@ -450,7 +450,7 @@ fn late_poll_skips_slots_without_bursts() {
     assert_eq!(p.metrics().missed_slots, 9);
     assert!(p.poll(Tick(201_111)).is_none());
     assert!(p.poll(Tick(20_000)).is_none());
-    assert_eq!(p.next_deadline(), Tick(220_000));
+    assert_eq!(p.next_deadline(), Tick(221_111));
 }
 
 #[test]
@@ -500,12 +500,16 @@ fn two_sides_of_a_late_boundary_cannot_burst() {
     for i in 0..12 {
         p.try_push_chunk(chunk(CodecKind::Opus, 1, i)).unwrap();
     }
+    assert!(p.poll(Tick::ZERO).is_some());
     assert_eq!(p.poll(Tick(199_999)).unwrap().scheduled_at, Tick(180_000));
-    assert!(p.poll(Tick(200_000)).is_none());
-    assert_eq!(p.next_deadline(), Tick(209_999));
-    assert_eq!(p.poll(Tick(210_000)).unwrap().scheduled_at, Tick(200_000));
-    assert_eq!(p.next_deadline(), Tick(220_000));
-    assert_eq!(p.poll(Tick(220_000)).unwrap().rtp_timestamp, 11 * 960);
+    assert_eq!(p.next_deadline(), Tick(219_999));
+    for now in [200_000, 210_000, 219_998] {
+        assert!(p.poll(Tick(now)).is_none());
+    }
+    assert_eq!(p.poll(Tick(219_999)).unwrap().rtp_timestamp, 10 * 960);
+    assert!(p.poll(Tick(220_000)).is_none());
+    assert_eq!(p.next_deadline(), Tick(239_999));
+    assert_eq!(p.poll(Tick(239_999)).unwrap().rtp_timestamp, 11 * 960);
 }
 
 #[test]
@@ -529,7 +533,150 @@ fn synchronous_cut_invalidates_playback_before_returning() {
     timings.sort_unstable();
     // Diagnostics only. CI scheduling pauses are outside the runtime's control.
     eprintln!(
-        "Synchronous cut + 31 packet purge + playback check p50 {:?}, p99 {:?}",
+        "Synchronous cut + 31 packet queue swap + playback check p50 {:?}, p99 {:?}",
         timings[63], timings[126]
+    );
+}
+
+#[test]
+fn split_packet_same_processing_tick_still_interrupts() {
+    let mut s = session();
+    s.set_tts_active(true);
+    let mut out = Vec::new();
+    let arrival = Tick(724_066);
+    for n in [0, 1] {
+        let event = s
+            .push_frame(speech(n), None, arrival, |f| out.push(f.pts_us))
+            .unwrap();
+        if n == 0 {
+            assert_eq!(event.step, TurnStep::Idle);
+            assert_eq!(s.injector().duck_gain(), 0.15);
+        } else {
+            assert_eq!(event.step, TurnStep::BargeInInterrupt);
+            assert_eq!(event.notice.unwrap().detected_at, arrival);
+        }
+    }
+    assert_eq!(out, [0, 10_000]);
+}
+
+#[test]
+fn processing_jitter_does_not_change_confirmation_or_silence() {
+    let mut s = session();
+    s.set_tts_active(true);
+    s.push_frame(speech(12), None, Tick(1_000), |_| panic!())
+        .unwrap();
+    let burst = Tick(970_000);
+    let event = s.push_frame(speech(13), None, burst, |_| {}).unwrap();
+    assert_eq!(event.step, TurnStep::BargeInInterrupt);
+    let silent = |n| PcmFrame10ms {
+        turn_id: TurnId(2),
+        ..frame(n, false)
+    };
+    assert_eq!(
+        s.push_frame(silent(14), None, Tick(2_000_000), |_| {})
+            .unwrap()
+            .step,
+        TurnStep::SpeechContinue
+    );
+    assert_eq!(
+        s.push_frame(silent(45), None, Tick(2_000_000), |_| {})
+            .unwrap()
+            .step,
+        TurnStep::TurnEnd
+    );
+}
+
+#[test]
+fn missing_capture_block_restarts_candidate() {
+    let mut s = session();
+    let mut out = Vec::new();
+    s.set_tts_active(true);
+    for n in [0, 2, 2] {
+        assert_eq!(
+            s.push_frame(speech(n), None, Tick::ZERO, |_| panic!())
+                .unwrap()
+                .step,
+            TurnStep::Idle
+        );
+    }
+    let event = s
+        .push_frame(speech(3), None, Tick::ZERO, |f| out.push(f.pts_us))
+        .unwrap();
+    assert_eq!(event.step, TurnStep::BargeInInterrupt);
+    assert_eq!(out, [20_000, 30_000]);
+}
+
+#[test]
+fn transcript_never_retags_a_stale_candidate() {
+    let mut s = session();
+    let mut out = Vec::new();
+    s.set_tts_active(true);
+    s.push_frame(speech(1), None, Tick(42), |_| panic!())
+        .unwrap();
+    let result = s
+        .push_frame(speech(150), Some("stop"), Tick(43), |f| out.push(f.pts_us))
+        .unwrap();
+    assert_eq!(result.step, TurnStep::BargeInInterrupt);
+    assert_eq!(out, [1_500_000]);
+}
+
+#[test]
+fn idle_clock_debt_does_not_consume_fresh_packets() {
+    let mut p = injector(CodecKind::Opus);
+    let tx = p.producer();
+    for n in [0, 1] {
+        if n == 0 {
+            assert!(p.poll(Tick(20_000)).is_none());
+        }
+        for i in 0..5 {
+            tx.try_push_chunk(chunk(CodecKind::Opus, 1, i)).unwrap();
+        }
+        let start = 1_999_999 + n * 4_000_000;
+        for i in 0..5 {
+            let now = Tick(start + i * PACKET_US);
+            let packet = p.poll(now).unwrap();
+            assert_eq!(packet.scheduled_at, now);
+            assert_eq!(packet.playback().unwrap().0.payload, [i as u8]);
+            assert_eq!(p.next_deadline(), now.saturating_add_us(PACKET_US));
+        }
+    }
+    assert_eq!(p.metrics().late_drops, 0);
+    assert_eq!(p.metrics().missed_slots, 0);
+}
+
+#[test]
+fn packed_slots_round_trip_signed_samples_and_wrap_at_arbitrary_capacity() {
+    for capacity in [1, 3, 5] {
+        let (mut tx, mut rx) = audio_bus(key(true), TurnId(1), capacity);
+        for i in 0..50 {
+            let mut input = frame(i, true);
+            input.samples =
+                std::array::from_fn(|j| (i as i16).wrapping_add((j as i16).wrapping_mul(743)));
+            input.samples[0] = i16::MIN;
+            input.samples[159] = i16::MAX;
+            assert_eq!(tx.try_push_frame(input), SendOutcome::Queued);
+            assert_eq!(rx.try_pop_frame(), Some(input));
+            assert!(rx.try_pop_frame().is_none());
+        }
+    }
+}
+
+#[test]
+fn repeated_cuts_without_intervening_producers_keep_queues_isolated() {
+    let mut p = injector(CodecKind::Opus);
+    let tx = p.producer();
+    tx.try_push_chunk(chunk(CodecKind::Opus, 1, 3)).unwrap();
+    for _ in 0..64 {
+        p.interrupt(BargeInReason::ExplicitUserCancel, Tick::ZERO);
+    }
+    assert_eq!(p.metrics().purged, 1);
+    assert_eq!(
+        tx.try_push_chunk(chunk(CodecKind::Opus, 1, 1)),
+        Err(PaceError::StaleTurn)
+    );
+    p.try_push_chunk(chunk(CodecKind::Opus, 65, 7)).unwrap();
+    assert_eq!(
+        p.poll(Tick::ZERO).unwrap().playback().unwrap().0.payload,
+        [7]
     );
 }
