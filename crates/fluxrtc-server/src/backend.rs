@@ -1,0 +1,127 @@
+//! One statically dispatched adapter per room. Hooks run under the room shard
+//! lock and must be nonblocking. Queue transport work, never call back inline.
+use crate::{Error, Result};
+use fluxrtc_proto::{
+    ActionProposal, ActionReceipt, DegradeReason, FluxClientMsg, FluxServerMsg, LayerDemandNotice,
+    MediaKind, ParticipantSummary, QualityLayer, ScopeEpoch, VerifiedWhisperGrant,
+};
+use std::collections::{HashMap, VecDeque};
+
+pub enum MediaEffect {
+    Signal {
+        peer_id: String,
+        message: FluxServerMsg,
+    },
+    Demand(LayerDemandNotice),
+}
+
+pub trait MediaBackend: Send + 'static {
+    fn joined(&mut self, participant: &ParticipantSummary);
+    fn left(&mut self, peer_id: &str);
+    fn companions_changed(&mut self, participant: &ParticipantSummary);
+    /// SDP, ICE, subscription and cancel-turn messages only.
+    fn signal(&mut self, peer_id: &str, message: FluxClientMsg) -> Result<Vec<MediaEffect>>;
+    /// Enforce the verified expiry at packet time, even if control I/O stalls.
+    fn activate(&mut self, grant: VerifiedWhisperGrant) -> Result<()>;
+    fn revoke(&mut self, peer_id: &str, epoch: ScopeEpoch);
+    fn proposed(&mut self, proposal: &ActionProposal);
+    /// Called exactly once per terminal transition, including expiry.
+    fn finalized(&mut self, proposal: &ActionProposal, receipt: &ActionReceipt);
+}
+
+/// Standalone control plane. Keeps bounded SDP/ICE history for an embedder,
+/// computes demand, and tracks verified private routes. Does no RTP or SDP synthesis.
+#[derive(Default)]
+pub struct InMemorySignalingMediaBackend {
+    pub(crate) room_id: String,
+    history: HashMap<String, VecDeque<FluxClientMsg>>,
+    subscriptions: HashMap<(String, String, MediaKind), QualityLayer>,
+    routes: HashMap<String, VerifiedWhisperGrant>,
+}
+
+impl InMemorySignalingMediaBackend {
+    pub fn new(id: &str) -> Self {
+        Self {
+            room_id: id.to_owned(),
+            ..Self::default()
+        }
+    }
+    pub fn signals(&self, peer: &str) -> impl Iterator<Item = &FluxClientMsg> {
+        self.history.get(peer).into_iter().flatten()
+    }
+    pub fn private_route(&self, peer: &str) -> Option<&VerifiedWhisperGrant> {
+        self.routes.get(peer)
+    }
+}
+
+impl MediaBackend for InMemorySignalingMediaBackend {
+    fn joined(&mut self, p: &ParticipantSummary) {
+        self.history.entry(p.peer_id.clone()).or_default();
+    }
+    fn left(&mut self, peer: &str) {
+        self.history.remove(peer);
+        self.routes.remove(peer);
+        self.subscriptions
+            .retain(|(source, target, _), _| source != peer && target != peer);
+    }
+    fn companions_changed(&mut self, _: &ParticipantSummary) {}
+    fn signal(&mut self, peer: &str, message: FluxClientMsg) -> Result<Vec<MediaEffect>> {
+        if let FluxClientMsg::SetSubscription {
+            publisher_id,
+            kind,
+            layer,
+        } = message
+        {
+            if !self.history.contains_key(&publisher_id) {
+                return Err(Error::Missing("publisher_missing"));
+            }
+            let key = (peer.to_owned(), publisher_id.clone(), kind);
+            if let Some(layer) = layer {
+                self.subscriptions.insert(key, layer);
+            } else {
+                self.subscriptions.remove(&key);
+            }
+            let mut active_layers: Vec<_> = self
+                .subscriptions
+                .iter()
+                .filter_map(|((_, id, k), layer)| {
+                    (id == &publisher_id && *k == kind).then_some(*layer)
+                })
+                .collect();
+            active_layers.sort_unstable();
+            active_layers.dedup();
+            return Ok(vec![MediaEffect::Demand(LayerDemandNotice {
+                room_id: self.room_id.clone(),
+                publisher_id,
+                kind,
+                active_layers,
+                degraded_reason: DegradeReason::SubscriberChoice,
+            })]);
+        }
+        let queue = self
+            .history
+            .get_mut(peer)
+            .ok_or(Error::Missing("peer_missing"))?;
+        if queue.len() == 32 {
+            queue.pop_front();
+        }
+        queue.push_back(message);
+        Ok(Vec::new())
+    }
+    fn activate(&mut self, grant: VerifiedWhisperGrant) -> Result<()> {
+        self.routes
+            .insert(grant.claims().owner_peer_id.clone(), grant);
+        Ok(())
+    }
+    fn revoke(&mut self, peer: &str, epoch: ScopeEpoch) {
+        if self
+            .routes
+            .get(peer)
+            .is_some_and(|g| g.claims().scope_epoch == epoch)
+        {
+            self.routes.remove(peer);
+        }
+    }
+    fn proposed(&mut self, _: &ActionProposal) {}
+    fn finalized(&mut self, _: &ActionProposal, _: &ActionReceipt) {}
+}
