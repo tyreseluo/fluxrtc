@@ -7,6 +7,7 @@ use std::{collections::HashMap, time::Instant};
 pub struct Timers {
     heap: Vec<(Instant, PeerKey)>,
     index: HashMap<u32, (u32, Option<usize>)>,
+    retired: HashMap<u32, u32>,
 }
 
 impl Timers {
@@ -14,11 +15,16 @@ impl Timers {
         self.heap.first().map(|x| x.0)
     }
     pub fn update(&mut self, key: PeerKey, at: Instant) -> bool {
-        if key == PeerKey::INVALID {
+        if key == PeerKey::INVALID
+            || self
+                .retired
+                .get(&key.slot)
+                .is_some_and(|&gen| key.gen <= gen)
+        {
             return false;
         }
         let slot = self.index.entry(key.slot).or_insert((key.gen, None));
-        if (key.gen.wrapping_sub(slot.0) as i32) < 0 {
+        if key.gen < slot.0 {
             return false;
         }
         slot.0 = key.gen;
@@ -44,6 +50,13 @@ impl Timers {
             self.fix(i)
         }
         true
+    }
+    /// Leaving permanently retires the slot generation, even after pop_due.
+    pub fn retire(&mut self, key: PeerKey) {
+        if self.index.get(&key.slot).is_some_and(|s| s.0 == key.gen) {
+            self.remove(key);
+            self.retired.insert(key.slot, key.gen);
+        }
     }
     pub fn pop_due(&mut self, now: Instant) -> Option<PeerKey> {
         let &(at, key) = self.heap.first()?;
@@ -120,5 +133,9 @@ mod tests {
         assert!(!t.remove(old));
         assert_eq!(t.pop_due(now), Some(new));
         assert!(!t.update(old, now));
+        assert!(t.update(new, now));
+        t.retire(new);
+        assert!(!t.update(new, now));
+        assert!(t.update(PeerKey::new(7, 4), now));
     }
 }

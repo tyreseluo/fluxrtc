@@ -1,12 +1,17 @@
 //! Single owner of str0m. Mutations end at an Output::Timeout. Never invoke
 //! the router from inside poll_output: events and transmits are staged separately.
-use crate::{invalid, red, Priority, SendQueue};
+use crate::{
+    invalid, red,
+    scheduler::{Grant, Pending},
+    Priority, SendQueue,
+};
 use fluxrtc_proto::{
     CodecKind, DownlinkKey, EgressSink, ForwardEdge, IngressPacketRef, NetworkGrade, PacketRewrite,
     PeerKey, PeerNetworkSnapshot, RtpHeaderMeta, ScopeEpoch, SendOutcome, TransportKind,
+    VoiceScope,
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::SocketAddr,
     sync::Arc,
@@ -34,6 +39,7 @@ pub struct SequenceMapper {
     offset: u32,
 }
 impl SequenceMapper {
+    /// Input is an extended u64 from str0m, never a bare 16-bit wire sequence.
     /// Preserve loss holes for NACK. A new source continues at the next
     /// sequence and one nominal frame after the last timestamp, including wrap.
     pub fn map(&mut self, seq: u64, ts: u32, reset: bool, frame_ticks: u32) -> Option<(u64, u32)> {
@@ -71,7 +77,9 @@ struct Downlink {
     codec: CodecKind,
     binding: Binding,
     seq: SequenceMapper,
-    previous: Option<(u32, Arc<[u8]>)>,
+    previous: Option<(u64, u32, Arc<[u8]>)>,
+    grant: Grant,
+    rtx: Option<u32>,
 }
 pub struct Inbound {
     pub mid: Mid,
@@ -151,11 +159,40 @@ impl Network {
     }
 }
 
+fn signaled_ssrcs(sdp: &str) -> HashSet<u32> {
+    let mut ids = HashSet::new();
+    for line in sdp.lines() {
+        if let Some(id) = line
+            .strip_prefix("a=ssrc:")
+            .and_then(|v| v.split_ascii_whitespace().next())
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            ids.insert(id);
+        }
+        if let Some(group) = line.strip_prefix("a=ssrc-group:") {
+            ids.extend(
+                group
+                    .split_ascii_whitespace()
+                    .skip(1)
+                    .filter_map(|v| v.parse::<u32>().ok()),
+            );
+        }
+    }
+    ids
+}
+pub(crate) type Check = (TransId, bool);
+
 pub struct Peer {
     key: PeerKey,
     rtc: Rtc,
     pending: Option<SdpPendingOffer>,
-    outputs: HashMap<u16, Downlink>,
+    outputs: Vec<Option<Downlink>>,
+    grants: HashMap<u32, Grant>,
+    reserved: HashSet<u32>,
+    offered: HashSet<u32>,
+    negotiated: Vec<(Mid, Option<Rid>)>,
+    // Receipt for the current write. Deferred pacer admissions are Queued.
+    receipt: Option<(u32, u16, SendOutcome)>,
     // Keep sequence continuity when the same SSRC survives renegotiation.
     saved: HashMap<u32, SequenceMapper>,
     events: VecDeque<PeerEvent>,
@@ -166,6 +203,13 @@ pub struct Peer {
     audio_pt: [bool; 128],
     clocks: HashMap<Mid, u32>,
     pub dropped_events: u64,
+}
+impl Drop for Peer {
+    fn drop(&mut self) {
+        for grant in self.grants.values() {
+            grant.revoke()
+        }
+    }
 }
 impl Peer {
     pub fn new(key: PeerKey, ice_lite: bool, opus_red: bool, now: Instant) -> io::Result<Self> {
@@ -195,7 +239,12 @@ impl Peer {
             key,
             rtc: builder.build(now),
             pending: None,
-            outputs: HashMap::new(),
+            outputs: Vec::new(),
+            grants: HashMap::new(),
+            reserved: HashSet::new(),
+            offered: HashSet::new(),
+            negotiated: Vec::new(),
+            receipt: None,
             saved: HashMap::new(),
             events: VecDeque::new(),
             queue: SendQueue::default(),
@@ -244,12 +293,20 @@ impl Peer {
     pub fn event(&mut self) -> Option<PeerEvent> {
         self.events.pop_front()
     }
+    pub(crate) fn queue_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
     pub(crate) fn has_pending(&self) -> bool {
         !self.queue.is_empty() || !self.events.is_empty()
     }
     pub fn dropped_transmits(&self) -> u64 {
         self.queue.dropped
     }
+    pub(crate) fn next_pending(&mut self, now: Instant) -> Option<Pending> {
+        self.queue.next(now)
+    }
+    /// Immediate handoff to a caller-owned socket. Do not buffer the returned
+    /// datagram externally. Use Mux for revocable, backpressured network I/O.
     pub fn transmit(&mut self, now: Instant) -> Option<str0m::net::Transmit> {
         self.queue.pop(now)
     }
@@ -286,7 +343,9 @@ impl Peer {
         self.drain(Instant::now(), None)?;
         let (sdp, pending) = result.ok_or_else(|| invalid("no media change"))?;
         self.pending = Some(pending);
-        Ok((mid, sdp.to_sdp_string()))
+        let sdp = sdp.to_sdp_string();
+        self.offered = signaled_ssrcs(&sdp);
+        Ok((mid, sdp))
     }
     pub fn answer(&mut self, sdp: &str) -> io::Result<String> {
         if self.pending.is_some() {
@@ -294,22 +353,60 @@ impl Peer {
         }
         let offer = SdpOffer::from_sdp_string(sdp).map_err(invalid)?;
         let answer = self.rtc.sdp_api().accept_offer(offer);
-        self.renegotiated()?;
-        Ok(answer.map_err(invalid)?.to_sdp_string())
+        self.drain(Instant::now(), None)?;
+        let answer = answer.map_err(|e| self.failed_sdp(e))?.to_sdp_string();
+        self.reserved = signaled_ssrcs(&answer);
+        self.reserved.extend(signaled_ssrcs(sdp));
+        self.renegotiated(&answer)?;
+        Ok(answer)
     }
     pub fn accept(&mut self, sdp: &str) -> io::Result<()> {
         let answer = SdpAnswer::from_sdp_string(sdp).map_err(invalid)?;
         let pending = self.pending.take().ok_or_else(|| invalid("no offer"))?;
         let result = self.rtc.sdp_api().accept_answer(pending, answer);
-        self.renegotiated()?;
-        result.map_err(invalid)
+        self.drain(Instant::now(), None)?;
+        result.map_err(|e| self.failed_sdp(e))?;
+        self.reserved = std::mem::take(&mut self.offered);
+        self.reserved.extend(signaled_ssrcs(sdp));
+        self.renegotiated(sdp)
     }
-    fn renegotiated(&mut self) -> io::Result<()> {
-        self.clocks.clear();
-        self.saved.clear();
-        for (_, d) in self.outputs.drain() {
-            self.saved.insert(d.binding.ssrc, d.seq);
+    fn failed_sdp(&mut self, err: impl ToString) -> io::Error {
+        // apply may have partially changed str0m. Fail closed, retaining
+        // sequence state for inspection rather than reusing a half-applied SDP.
+        for grant in self.grants.values() {
+            grant.revoke()
         }
+        self.queue.purge();
+        self.rtc.disconnect();
+        let _ = self.drain(Instant::now(), None);
+        invalid(err)
+    }
+    fn renegotiated(&mut self, answer: &str) -> io::Result<()> {
+        // Also retain the negotiated stream identities for RTX learned later
+        // through MID/RID extensions (no signaled FID group).
+        self.negotiated.clear();
+        for mid in answer
+            .lines()
+            .filter_map(|l| l.strip_prefix("a=mid:"))
+            .map(Mid::from)
+        {
+            let Some(media) = self.rtc.media(mid) else {
+                continue;
+            };
+            self.negotiated.push((mid, None));
+            for ids in [media.rids_tx(), media.rids_rx()] {
+                if let str0m::media::Rids::Specific(ids) = ids {
+                    self.negotiated
+                        .extend(ids.iter().map(|&rid| (mid, Some(rid))));
+                }
+            }
+        }
+        self.clocks.clear();
+        for i in 0..self.outputs.len() {
+            self.unbind_slot(i as u16)?;
+        }
+        self.saved
+            .retain(|ssrc, _| self.rtc.direct_api().stream_tx(&(*ssrc).into()).is_some());
         self.audio_pt.fill(false);
         for p in self
             .rtc
@@ -359,46 +456,97 @@ impl Peer {
             orientation: ext.id_of(Extension::VideoOrientation),
             content: ext.id_of(Extension::VideoContentType),
         };
-        let ssrc = self
+        let ids = self
             .rtc
             .direct_api()
             .stream_tx_by_mid(mid, rid)
-            .map(|tx| *tx.ssrc());
+            .map(|tx| (*tx.ssrc(), tx.rtx().map(|r| *r)));
         self.drain(Instant::now(), None)?;
-        binding.ssrc = ssrc.ok_or_else(|| invalid("no negotiated SSRC"))?;
+        let (ssrc, rtx) = ids.ok_or_else(|| invalid("no negotiated SSRC"))?;
+        binding.ssrc = ssrc;
         if self
             .outputs
             .iter()
-            .any(|(&slot, d)| slot != key.out_idx && d.binding.ssrc == binding.ssrc)
+            .flatten()
+            .any(|d| d.key.out_idx != key.out_idx && d.binding.ssrc == ssrc)
         {
             return Err(invalid("SSRC already bound"));
         }
-        self.unbind_slot(key.out_idx);
-        let seq = self.saved.remove(&binding.ssrc).unwrap_or_default();
+        self.unbind_slot(key.out_idx)?;
+        let seq = self.saved.remove(&ssrc).unwrap_or_default();
         self.clocks.insert(mid, codec.clock_rate());
-        self.outputs.insert(
-            key.out_idx,
-            Downlink {
-                key,
-                scope,
-                mid,
-                rid,
-                codec,
-                binding,
-                seq,
-                previous: None,
-            },
-        );
+        let grant = Grant::new();
+        self.grants.insert(ssrc, grant.clone());
+        if let Some(r) = rtx {
+            self.grants.insert(r, grant.clone());
+        }
+        let index = usize::from(key.out_idx);
+        if self.outputs.len() <= index {
+            self.outputs.resize_with(index + 1, || None);
+        }
+        self.outputs[index] = Some(Downlink {
+            key,
+            scope,
+            mid,
+            rid,
+            codec,
+            binding,
+            seq,
+            previous: None,
+            grant,
+            rtx,
+        });
         Ok(binding)
     }
-    fn unbind_slot(&mut self, slot: u16) {
-        if let Some(d) = self.outputs.remove(&slot) {
-            self.saved.insert(d.binding.ssrc, d.seq);
+    fn unbind_slot(&mut self, slot: u16) -> io::Result<()> {
+        let Some(d) = self
+            .outputs
+            .get_mut(usize::from(slot))
+            .and_then(Option::take)
+        else {
+            return Ok(());
+        };
+        d.grant.revoke();
+        let id = d.binding.ssrc;
+        self.grants.remove(&id);
+        if let Some(r) = d.rtx {
+            self.grants.remove(&r);
         }
+        self.queue.purge();
+        let written = d.seq.highest != 0;
+        self.saved.insert(id, d.seq);
+        if !written {
+            return Ok(());
+        }
+        // reset_buffers is private in 0.26. Replace the live sender to discard
+        // its pacer, NACK history and RTX cache before another grant can use it.
+        let live = self
+            .rtc
+            .direct_api()
+            .stream_tx(&id.into())
+            .filter(|tx| tx.mid() == d.mid && tx.rid() == d.rid)
+            .map(|tx| tx.rtx());
+        self.drain(Instant::now(), None)?;
+        if let Some(rtx) = live {
+            self.rtc.direct_api().remove_stream_tx(id.into());
+            self.drain(Instant::now(), None)?;
+            self.rtc
+                .direct_api()
+                .declare_stream_tx(id.into(), rtx, d.mid, d.rid);
+            self.drain(Instant::now(), None)?;
+        }
+        Ok(())
     }
     pub fn unbind(&mut self, key: DownlinkKey) {
-        if self.outputs.get(&key.out_idx).is_some_and(|d| d.key == key) {
-            self.unbind_slot(key.out_idx)
+        if self
+            .outputs
+            .get(usize::from(key.out_idx))
+            .and_then(Option::as_ref)
+            .is_some_and(|d| d.key == key)
+            && self.unbind_slot(key.out_idx).is_err()
+        {
+            self.rtc.disconnect();
+            let _ = self.drain(Instant::now(), None);
         }
     }
     pub fn reset_ssrc(
@@ -409,24 +557,46 @@ impl Peer {
     ) -> io::Result<Binding> {
         let d = self
             .outputs
-            .get(&key.out_idx)
+            .get(usize::from(key.out_idx))
+            .and_then(Option::as_ref)
             .filter(|d| d.key == key)
             .ok_or_else(|| invalid("unknown slot"))?;
         let (old, mid, rid, codec, scope) = (d.binding.ssrc, d.mid, d.rid, d.codec, d.scope);
         if ssrc == 0
             || rtx == Some(ssrc)
             || rtx == Some(0)
-            || self.outputs.values().any(|d| Some(d.binding.ssrc) == rtx)
+            || [Some(ssrc), rtx].into_iter().flatten().any(|v| {
+                self.reserved.contains(&v)
+                    || self.offered.contains(&v)
+                    || self.grants.contains_key(&v)
+            })
         {
             return Err(invalid("invalid SSRC"));
         }
         // str0m 0.26 reset_stream_tx changes the value without rekeying its map.
-        let exists = self.rtc.direct_api().stream_tx(&ssrc.into()).is_some();
+        let mut api = self.rtc.direct_api();
+        let candidates = [Some(ssrc), rtx];
+        let collides = |id: Ssrc| candidates.contains(&Some(*id));
+        let exists =
+            candidates.into_iter().flatten().any(|id| {
+                api.stream_tx(&id.into()).is_some() || api.stream_rx(&id.into()).is_some()
+            }) || self.negotiated.iter().any(|&(mid, rid)| {
+                api.stream_tx_by_mid(mid, rid)
+                    .and_then(|tx| tx.rtx())
+                    .is_some_and(collides)
+                    || api
+                        .stream_rx_by_mid(mid, rid)
+                        .and_then(|rx| rx.rtx())
+                        .is_some_and(collides)
+            });
         self.drain(Instant::now(), None)?;
         if exists {
             return Err(invalid("SSRC already in use"));
         }
-        self.unbind(key);
+        self.unbind_slot(key.out_idx)?;
+        self.saved.remove(&old);
+        self.reserved.insert(ssrc);
+        self.reserved.extend(rtx);
         self.rtc.direct_api().remove_stream_tx(old.into());
         self.drain(Instant::now(), None)?;
         self.rtc
@@ -457,6 +627,17 @@ impl Peer {
         } else {
             None
         };
+        self.receive_routed(now, proto, source, destination, bytes, check)
+    }
+    pub(crate) fn receive_routed(
+        &mut self,
+        now: Instant,
+        proto: Protocol,
+        source: SocketAddr,
+        destination: SocketAddr,
+        bytes: &[u8],
+        check: Option<Check>,
+    ) -> io::Result<Option<bool>> {
         let input = Input::Receive(
             now,
             Receive {
@@ -524,7 +705,29 @@ impl Peer {
                             accepted = true;
                         }
                     }
-                    self.queue.push(tx, priority, now);
+                    if priority == Priority::Control {
+                        self.queue.push(tx, priority, now);
+                    } else if bytes.len() >= 12 {
+                        // The fixed RTP header is readable on SRTP. Attribute
+                        // delayed pacer and RTX outputs by wire SSRC, not by
+                        // whichever input happened to drive poll_output.
+                        let ssrc = u32::from_be_bytes(bytes[8..12].try_into().unwrap());
+                        let seq = u16::from_be_bytes([bytes[2], bytes[3]]);
+                        // str0m uses the reserved SSRC 0 for pure BWE padding.
+                        if ssrc == 0 && bytes[0] & 0x20 != 0 {
+                            self.queue.push(tx, priority, now);
+                            continue;
+                        }
+                        let Some(grant) = self.grants.get(&ssrc) else {
+                            continue;
+                        };
+                        let outcome = self.queue.admit(tx, priority, now, Some(grant.clone()));
+                        if let Some((id, n, status)) = &mut self.receipt {
+                            if *id == ssrc && *n == seq {
+                                *status = outcome;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -596,19 +799,24 @@ impl Peer {
                 let Some(blocks) = red::unpack(pt, h.timestamp, &p.payload) else {
                     return;
                 };
-                let count = blocks.len();
-                for (i, block) in blocks.into_iter().enumerate() {
-                    let Some(seq) = header.seq_no.checked_sub((count - 1 - i) as u64) else {
-                        continue;
+                let history = self.recovery.entry(h.ssrc).or_default();
+                if !history.record(header.seq_no, h.timestamp) {
+                    return;
+                }
+                for block in blocks.iter() {
+                    let seq = if block.primary {
+                        header.seq_no
+                    } else {
+                        let Some(seq) = self
+                            .recovery
+                            .get_mut(&h.ssrc)
+                            .unwrap()
+                            .repair(header.seq_no, block.timestamp)
+                        else {
+                            continue;
+                        };
+                        seq
                     };
-                    if !self
-                        .recovery
-                        .entry(h.ssrc)
-                        .or_default()
-                        .accept(block.timestamp)
-                    {
-                        continue;
-                    }
                     let meta = if block.primary {
                         header
                     } else {
@@ -632,7 +840,12 @@ impl Peer {
                 }
                 return;
             }
-            if !self.recovery.entry(h.ssrc).or_default().accept(h.timestamp) {
+            if !self
+                .recovery
+                .entry(h.ssrc)
+                .or_default()
+                .record(header.seq_no, h.timestamp)
+            {
                 return;
             }
         }
@@ -656,14 +869,16 @@ impl Peer {
     ) -> SendOutcome {
         let Some(d) = self
             .outputs
-            .get_mut(&edge.downlink.out_idx)
+            .get_mut(usize::from(edge.downlink.out_idx))
+            .and_then(Option::as_mut)
             .filter(|d| d.key == edge.downlink)
         else {
             return SendOutcome::PeerMissing;
         };
-        if [edge.scope_epoch, packet.scope_epoch, rewrite.scope_epoch]
-            .iter()
-            .any(|&e| e != d.scope)
+        if matches!(packet.scope, VoiceScope::Whisper{scope_epoch,..} | VoiceScope::EarPiece{scope_epoch,..} if *scope_epoch!=d.scope)
+            || [edge.scope_epoch, packet.scope_epoch, rewrite.scope_epoch]
+                .iter()
+                .any(|&e| e != d.scope)
         {
             return SendOutcome::ScopeRevoked;
         }
@@ -685,8 +900,8 @@ impl Peer {
             .stream_tx(&b.ssrc.into())
             .filter(|tx| tx.mid() == d.mid && tx.rid() == d.rid && *tx.ssrc() == b.ssrc)
         else {
-            self.unbind_slot(edge.downlink.out_idx);
             let _ = self.drain(now, None);
+            let _ = self.unbind_slot(edge.downlink.out_idx);
             return SendOutcome::PeerMissing;
         };
         // Bound str0m's internal pre-pacer backlog as well as encrypted
@@ -723,21 +938,25 @@ impl Peer {
             ..Default::default()
         };
         let (pt, wire) = if let Some(red) = b.red_pt {
-            if rewrite.reset_seq_anchor || h.marker {
+            if rewrite.reset_seq_anchor || (h.marker && seq == d.seq.highest) {
                 d.previous = None
             }
             let prev = d
                 .previous
                 .as_ref()
-                .filter(|(_, v)| v.len() + payload.len() + 5 <= 1140)
-                .map(|(t, v)| (*t, v.as_ref()));
+                .filter(|(n, _, v)| {
+                    n.checked_add(1) == Some(seq) && v.len() + payload.len() + 5 <= 1140
+                })
+                .map(|(_, t, v)| (*t, v.as_ref()));
             let Some(bytes) = red::pack(b.pt, ts, &payload, prev) else {
                 let _ = self.drain(now, None);
                 return SendOutcome::Expired;
             };
             self.network.red_bytes += bytes.len() - payload.len();
             self.network.audio_bytes += bytes.len();
-            d.previous = Some((ts, payload));
+            if seq == d.seq.highest {
+                d.previous = Some((seq, ts, payload));
+            }
             (red, Arc::from(bytes))
         } else {
             (b.pt, payload)
@@ -748,13 +967,13 @@ impl Peer {
                 .ext_vals(ext)
                 .nackable(video),
         );
-        let drops = self.queue.dropped;
-        if self.drain(now, None).is_err() {
+        self.receipt = Some((b.ssrc, seq as u16, SendOutcome::Queued));
+        let result = self.drain(now, None);
+        let (_, _, outcome) = self.receipt.take().unwrap();
+        if result.is_err() {
             SendOutcome::PeerMissing
-        } else if drops != self.queue.dropped {
-            SendOutcome::QueueFull
         } else {
-            SendOutcome::Queued
+            outcome
         }
     }
 }
@@ -797,5 +1016,34 @@ mod tests {
         assert_eq!((s.bitrate_up_kbps, s.bitrate_down_kbps), (200, 400));
         assert_eq!((s.loss_up_pct, s.loss_down_pct), (1., 2.));
         assert_eq!((s.rtt_ms, s.bars), (65, 3));
+    }
+
+    #[test]
+    fn encrypted_audio_receipt_is_independent_of_other_evictions() {
+        use crate::tests::{address, connected_pair, edge, forward_scoped};
+        use str0m::net::Transmit;
+        let (mut peer, _remote, mid) = connected_pair(false);
+        let (e, r, _) = edge(&mut peer, mid);
+        for (priority, i, expected) in [
+            (Priority::Video, 1, SendOutcome::Queued),
+            (Priority::Control, 2, SendOutcome::QueueFull),
+        ] {
+            let now = Instant::now();
+            peer.queue = SendQueue::default();
+            for _ in 0..crate::scheduler::LIMIT {
+                let tx = Transmit {
+                    proto: Protocol::Udp,
+                    source: address(1),
+                    destination: address(2),
+                    contents: vec![0; 32].into(),
+                };
+                assert_eq!(peer.queue.push(tx, priority, now), SendOutcome::Queued);
+            }
+            assert_eq!(
+                forward_scoped(&mut peer, &e, r, i, &VoiceScope::Public),
+                expected
+            );
+            assert!(peer.dropped_transmits() > 0);
+        }
     }
 }

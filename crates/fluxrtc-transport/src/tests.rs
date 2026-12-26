@@ -13,10 +13,10 @@ use str0m::{
 };
 use tokio::net::UdpSocket;
 
-fn address(port: u16) -> SocketAddr {
+pub(crate) fn address(port: u16) -> SocketAddr {
     ([127, 0, 0, 1], port).into()
 }
-fn peer(index: u32, lite: bool, red: bool) -> Peer {
+pub(crate) fn peer(index: u32, lite: bool, red: bool) -> Peer {
     let mut p = Peer::new(PeerKey::new(index, 1), lite, red, Instant::now()).unwrap();
     p.add_host(address(12000 + index as u16), false).unwrap();
     p
@@ -68,7 +68,7 @@ fn transfer(a: &mut Peer, b: &mut Peer, drop_pt: Option<u8>) -> bool {
     }
     dropped
 }
-fn edge(a: &mut Peer, mid: Mid) -> (ForwardEdge, PacketRewrite, Option<u8>) {
+pub(crate) fn edge(a: &mut Peer, mid: Mid) -> (ForwardEdge, PacketRewrite, Option<u8>) {
     let downlink = DownlinkKey::new(a.key(), 0, 1);
     let b = a
         .bind(downlink, mid, None, CodecKind::Opus, ScopeEpoch(2))
@@ -90,6 +90,15 @@ fn edge(a: &mut Peer, mid: Mid) -> (ForwardEdge, PacketRewrite, Option<u8>) {
     (e, r, b.red_pt)
 }
 fn forward(a: &mut Peer, e: &ForwardEdge, r: PacketRewrite, i: u8) -> SendOutcome {
+    forward_scoped(a, e, r, i, &VoiceScope::Public)
+}
+pub(crate) fn forward_scoped(
+    a: &mut Peer,
+    e: &ForwardEdge,
+    r: PacketRewrite,
+    i: u8,
+    scope: &VoiceScope,
+) -> SendOutcome {
     a.try_send(
         e,
         &IngressPacketRef {
@@ -99,7 +108,7 @@ fn forward(a: &mut Peer, e: &ForwardEdge, r: PacketRewrite, i: u8) -> SendOutcom
             kind: MediaKind::Audio,
             codec: CodecKind::Opus,
             layer: None,
-            scope: &VoiceScope::Public,
+            scope,
             scope_epoch: ScopeEpoch(2),
             header: RtpHeaderMeta {
                 pt: 111,
@@ -184,7 +193,10 @@ fn attr<'a>(sdp: &'a str, name: &str) -> &'a str {
         .find_map(|line| line.strip_prefix(name))
         .unwrap()
 }
-fn check(offer: &str, answer: &str, good: bool, nominate: bool) -> Vec<u8> {
+pub(crate) fn check(offer: &str, answer: &str, good: bool, nominate: bool) -> Vec<u8> {
+    check_priority(offer, answer, good, nominate, 1862270975)
+}
+fn check_priority(offer: &str, answer: &str, good: bool, nominate: bool, priority: u32) -> Vec<u8> {
     let user = format!(
         "{}:{}",
         attr(answer, "a=ice-ufrag:"),
@@ -197,7 +209,7 @@ fn check(offer: &str, answer: &str, good: bool, nominate: bool) -> Vec<u8> {
     };
     let mut wire = vec![0; 512];
     let request =
-        StunMessage::binding_request(&user, TransId::new(), true, 100, 1862270975, nominate);
+        StunMessage::binding_request(&user, TransId::new(), true, 100, priority, nominate);
     let n = request
         .to_bytes(Some(pass.as_bytes()), &mut wire, |key, parts| {
             let mut mac = Hmac::<Sha1>::new_from_slice(key).unwrap();
@@ -311,7 +323,7 @@ async fn passive_tcp_binding_over_framed_stream() {
 }
 
 #[tokio::test]
-async fn mux_delivers_srtp_before_and_after_udp_port_change() {
+async fn bidirectional_srtp_roaming_follows_selected_priority() {
     let room = RoomKey::new(2, 1);
     let key = PeerKey::new(1, 1);
     let (send, mut events) = tokio::sync::mpsc::channel(8);
@@ -322,57 +334,97 @@ async fn mux_delivers_srtp_before_and_after_udp_port_change() {
     })
     .await
     .unwrap();
-    let mut socket = UdpSocket::bind(address(0)).await.unwrap();
-    let local = socket.local_addr().unwrap();
+    let sockets = [
+        UdpSocket::bind(address(0)).await.unwrap(),
+        UdpSocket::bind(address(0)).await.unwrap(),
+        UdpSocket::bind(address(0)).await.unwrap(),
+    ];
+    let local = sockets[0].local_addr().unwrap();
     let mut client = Peer::new(key, false, false, Instant::now()).unwrap();
     client.add_host(local, false).unwrap();
     let (mid, offer) = client
-        .offer(Kind::Audio, Direction::SendOnly, "mic".into())
+        .offer(Kind::Audio, Direction::SendRecv, "mic".into())
         .unwrap();
     let copy = offer.clone();
-    let answer = mux
+    let (answer, (down, rewrite, _)) = mux
         .call(room, move |s| {
             s.join(room, key, false)?;
-            s.with_peer(key, |p| p.answer(&copy))
+            s.with_peer(key, |p| {
+                let answer = p.answer(&copy)?;
+                Ok((answer, edge(p, mid)))
+            })
         })
         .await
         .unwrap()
         .unwrap();
     client.accept(&answer).unwrap();
-    let (edge, rewrite, _) = edge(&mut client, mid);
-    let mut phase = 0;
-    let mut buf = [0; 65536];
-    tokio::time::timeout(Duration::from_secs(5),async{
-        loop{
-            if client.connected()&&phase==0{
-                phase=1;
-                assert_eq!(forward(&mut client,&edge,rewrite,1),SendOutcome::Queued);
-            }
-            while let Some(tx)=client.transmit(Instant::now()){
-                socket.send_to(&tx.contents,tx.destination).await.unwrap();
-            }
-            tokio::select!{
-                Ok((n,src))=socket.recv_from(&mut buf)=>{
-                    if phase==2&&buf[..n].starts_with(&[1,1]){
-                        phase=3;
-                        assert_eq!(forward(&mut client,&edge,rewrite,2),SendOutcome::Queued);
-                    }else{
-                        client.receive(Instant::now(),Protocol::Udp,src,local,&buf[..n]).unwrap();
+    let (up, input, _) = edge(&mut client, mid);
+    let mut buf = [[0; 2048]; 3];
+    // Original host, lower-priority rebinding (host still selected),
+    // then a third, higher-priority nomination which wins immediately.
+    for (idx, priority, expected) in [(0, 0, 0), (1, 100, 0), (2, 2_130_706_431, 2)] {
+        let socket = &sockets[idx];
+        let value = 1 + idx as u8;
+        if idx != 0 {
+            let request = check_priority(&offer, &answer, true, true, priority);
+            socket.send_to(&request, mux.addr()).await.unwrap();
+            let n = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf[idx]))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(StunMessage::parse(&buf[idx][..n])
+                .unwrap()
+                .is_successful_binding_response());
+        }
+        let mut sent = false;
+        let round_trip = async {
+            loop {
+                if client.connected() && !sent {
+                    sent = true;
+                    assert_eq!(forward(&mut client, &up, input, value), SendOutcome::Queued);
+                }
+                while let Some(tx) = client.transmit(Instant::now()) {
+                    socket.send_to(&tx.contents, tx.destination).await.unwrap();
+                }
+                let [a, b, c] = &mut buf;
+                let (path, n) = tokio::select! {
+                    Ok(n) = sockets[0].recv(a) => (0, n),
+                    Ok(n) = sockets[1].recv(b) => (1, n),
+                    Ok(n) = sockets[2].recv(c) => (2, n),
+                    _ = tokio::time::sleep_until(client.deadline().into()) => {
+                        client.timeout(Instant::now()).unwrap();
+                        continue;
+                    },
+                    Some((r, k, v)) = events.recv() => {
+                        assert_eq!((r, k, v), (room, key, value));
+                        let result = mux.call(room, move |s| {
+                            s.with_peer(key, |p| Ok(forward(p, &down, rewrite, v)))
+                        }).await.unwrap().unwrap();
+                        assert_eq!(result, SendOutcome::Queued);
+                        continue;
+                    }
+                };
+                client
+                    .receive(
+                        Instant::now(),
+                        Protocol::Udp,
+                        mux.addr(),
+                        local,
+                        &buf[path][..n],
+                    )
+                    .unwrap();
+                while let Some(event) = client.event() {
+                    if let PeerEvent::Media(pkt) = event {
+                        assert_eq!((pkt.payload[1], path), (value, expected));
+                        return;
                     }
                 }
-                _=tokio::time::sleep_until(client.deadline().into())=>client.timeout(Instant::now()).unwrap(),
-                Some((r,k,value))=events.recv()=>{
-                    assert_eq!((r,k),(room,key));
-                    if phase==3{assert_eq!(value,2);break}
-                    assert_eq!(value,1);
-                    socket=UdpSocket::bind(address(0)).await.unwrap();
-                    assert_ne!(socket.local_addr().unwrap(),local);
-                    phase=2;
-                    socket.send_to(&check(&offer,&answer,true,true),mux.addr()).await.unwrap();
-                }
             }
-        }
-    }).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), round_trip)
+            .await
+            .unwrap();
+    }
 }
 
 #[test]
@@ -408,6 +460,7 @@ async fn shard_stats_and_peer_generation_survive_leave() {
         let key = PeerKey::new(1, 4);
         s.join(room, key, true).unwrap();
         s.leave(key).unwrap();
+        assert!(s.join(room, key, true).is_err());
         assert!(s.join(room, PeerKey::new(1, 3), true).is_err());
         s.join(room, PeerKey::new(1, 5), true).unwrap();
         assert!(s.with_peer(key, |_| Ok(())).is_err());
@@ -415,4 +468,91 @@ async fn shard_stats_and_peer_generation_survive_leave() {
     .await
     .unwrap();
     assert_eq!(mux.arena_stats(room).await.unwrap(), ArenaStats::default());
+}
+
+#[test]
+fn extended_sequence_reordering_across_wrap_then_source_switch() {
+    let mut s = SequenceMapper::default();
+    assert_eq!(s.map(65534, 1000, false, 960), Some((1, 1000)));
+    assert_eq!(s.map(65536, 2920, false, 960), Some((3, 2920)));
+    assert_eq!(s.map(65535, 1960, false, 960), Some((2, 1960)));
+    assert_eq!(s.map(7, 50, true, 960), Some((4, 3880)));
+    assert_eq!(s.map(6, 0, false, 960), None);
+    assert_eq!(s.map(8, 1010, false, 960), Some((5, 4840)));
+}
+
+pub(crate) fn connected_pair(red: bool) -> (Peer, Peer, Mid) {
+    let (mut a, mut b, mid) = negotiate(red);
+    let start = Instant::now();
+    while !a.connected() || !b.connected() {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        transfer(&mut a, &mut b, None);
+        transfer(&mut b, &mut a, None);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    (a, b, mid)
+}
+
+#[test]
+fn srtp_sequence_survives_unbind_and_two_renegotiations() {
+    let (mut a, mut b, mid) = connected_pair(false);
+    let (e, r, _) = edge(&mut a, mid);
+    assert_eq!(forward(&mut a, &e, r, 1), SendOutcome::Queued);
+    transfer(&mut a, &mut b, None);
+    a.unbind(e.downlink);
+    for name in ["slides", "camera"] {
+        let (_, offer) = a
+            .offer(Kind::Video, Direction::SendOnly, name.into())
+            .unwrap();
+        assert!(a.accept("malformed answer").is_err());
+        a.accept(&b.answer(&offer).unwrap()).unwrap();
+    }
+    let (next, r, _) = edge(&mut a, mid);
+    assert_eq!(e.dst_ssrc, next.dst_ssrc);
+    assert_eq!(forward(&mut a, &next, r, 2), SendOutcome::Queued);
+    transfer(&mut a, &mut b, None);
+    let mut seq = vec![];
+    while let Some(ev) = b.event() {
+        if let PeerEvent::Media(pkt) = ev {
+            seq.push(pkt.header.seq_no)
+        }
+    }
+    assert_eq!(seq, [1, 2]);
+}
+
+#[test]
+fn reset_checks_unbound_primary_and_rtx() {
+    let (mut a, mut b, mid) = negotiate(false);
+    let (_, offer) = a
+        .offer(Kind::Video, Direction::SendOnly, "slides".into())
+        .unwrap();
+    a.accept(&b.answer(&offer).unwrap()).unwrap();
+    let (e, _, _) = edge(&mut a, mid);
+    let pair = attr(&offer, "a=ssrc-group:FID ")
+        .split_whitespace()
+        .map(|v| v.parse::<u32>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(pair.len(), 2);
+    for id in pair {
+        assert!(a.reset_ssrc(e.downlink, id, None).is_err());
+        assert!(a.reset_ssrc(e.downlink, 7777, Some(id)).is_err());
+    }
+}
+
+#[test]
+fn late_downlink_packet_does_not_rewind_red_history() {
+    let (mut a, mut b, mid) = connected_pair(true);
+    let (e, r, red) = edge(&mut a, mid);
+    for i in [1, 3, 2, 4] {
+        assert_eq!(forward(&mut a, &e, r, i), SendOutcome::Queued);
+        let dropped = transfer(&mut a, &mut b, if i == 3 { red } else { None });
+        assert_eq!(dropped, i == 3);
+    }
+    let mut seq = vec![];
+    while let Some(ev) = b.event() {
+        if let PeerEvent::Media(pkt) = ev {
+            seq.push((pkt.header.seq_no, pkt.recovered))
+        }
+    }
+    assert_eq!(seq, [(1, false), (2, false), (3, true), (4, false)]);
 }

@@ -310,11 +310,14 @@ async fn session(
 mod tests {
     use super::*;
     use turn_server_proto::types::{
-        attribute::{RequestedTransport, XorRelayedAddress},
-        message::ALLOCATE,
+        attribute::{ChannelNumber, RequestedTransport, XorPeerAddress, XorRelayedAddress},
+        channel::ChannelData,
+        message::{ALLOCATE, CHANNEL_BIND, CREATE_PERMISSION},
         stun::{
             attribute::{ErrorCode, Nonce, Realm},
-            message::{IntegrityAlgorithm, MessageWrite, MessageWriteExt, MessageWriteVec},
+            message::{
+                IntegrityAlgorithm, MessageClass, MessageWrite, MessageWriteExt, MessageWriteVec,
+            },
         },
         TurnCredentials,
     };
@@ -334,10 +337,35 @@ mod tests {
         assert!(!cfg.permits("10.0.0.1:9000".parse().unwrap()));
     }
     #[tokio::test]
-    async fn turn_challenge_and_authenticated_allocation() {
+    async fn authenticated_turn_channel_round_trip_to_mux_only() {
         let cfg = config();
         let ip = cfg.advertised_ips[0];
-        let service = TurnService::bind(ip, cfg).await.unwrap();
+        use crate::tests::{check, peer};
+        use fluxrtc_proto::{PeerKey, RoomKey};
+        use str0m::{
+            ice::StunMessage,
+            media::{Direction, MediaKind},
+        };
+        use tokio::time::timeout;
+        let mux = crate::Mux::bind((ip, 0).into(), 1, |_, _, _, _| {})
+            .await
+            .unwrap();
+        let service = mux.turn(0, cfg.turn_secret).await.unwrap();
+        let room = RoomKey::new(0, 1);
+        let key = PeerKey::new(1, 1);
+        let (_, offer) = peer(3, false, false)
+            .offer(MediaKind::Audio, Direction::SendOnly, "mic".into())
+            .unwrap();
+        let copy = offer.clone();
+        let answer = mux
+            .call(room, move |s| {
+                s.join(room, key, false)?;
+                s.with_peer(key, |p| p.answer(&copy))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let binding = check(&offer, &answer, true, true);
         let socket = UdpSocket::bind((ip, 0)).await.unwrap();
         socket.connect((ip, service.port())).await.unwrap();
         let mut buf = [0; 2048];
@@ -364,12 +392,74 @@ mod tests {
         req.add_message_integrity(&cred.clone().into(), IntegrityAlgorithm::Sha1)
             .unwrap();
         socket.send(&req.finish()).await.unwrap();
+        let mut buf = [0; 2048];
         let n = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf))
             .await
             .unwrap()
             .unwrap();
         let response = Message::from_bytes(&buf[..n]).unwrap();
-        response.validate_integrity(&cred.into()).unwrap();
-        assert!(response.attribute::<XorRelayedAddress>().is_ok());
+        response.validate_integrity(&cred.clone().into()).unwrap();
+        let relay = response
+            .attribute::<XorRelayedAddress>()
+            .unwrap()
+            .addr(response.transaction_id());
+        let forbidden = UdpSocket::bind((ip, 0)).await.unwrap();
+        let wrong_ip = SocketAddr::new([127, 0, 0, 2].into(), mux.addr().port());
+        for (channel, target) in [
+            (0x4000, mux.addr()),
+            (0x4001, forbidden.local_addr().unwrap()),
+            (0x4002, wrong_ip),
+        ] {
+            for method in [CREATE_PERMISSION, CHANNEL_BIND] {
+                let mut req = Message::builder_request(method, MessageWriteVec::new());
+                if method == CHANNEL_BIND {
+                    req.add_attribute(&ChannelNumber::new(channel)).unwrap();
+                }
+                req.add_attribute(&XorPeerAddress::new(target, req.transaction_id()))
+                    .unwrap();
+                req.add_attribute(&nonce).unwrap();
+                req.add_attribute(&realm).unwrap();
+                req.add_attribute(&Username::new(&user).unwrap()).unwrap();
+                req.add_message_integrity(&cred.clone().into(), IntegrityAlgorithm::Sha1)
+                    .unwrap();
+                let id = req.transaction_id();
+                socket.send(&req.finish()).await.unwrap();
+                let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let reply = Message::from_bytes(&buf[..n]).unwrap();
+                assert_eq!(reply.transaction_id(), id);
+                assert!(reply.has_class(MessageClass::Success));
+                reply.validate_integrity(&cred.clone().into()).unwrap();
+            }
+            let mut wire = vec![0; 4 + binding.len()];
+            ChannelData::new(channel, &binding).write_into_unchecked(&mut wire);
+            socket.send(&wire).await.unwrap();
+            if channel == 0x4000 {
+                let n = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let reply = ChannelData::parse(&buf[..n]).unwrap();
+                assert_eq!(reply.id(), channel);
+                let stun = StunMessage::parse(reply.data()).unwrap();
+                assert!(stun.is_successful_binding_response());
+                assert_eq!(
+                    stun.trans_id(),
+                    StunMessage::parse(&binding).unwrap().trans_id()
+                );
+            } else {
+                // TURN permissions alone do not authorize a mux destination.
+                assert!(!service.config.permits(target));
+            }
+        }
+        forbidden.send_to(&binding, relay).await.unwrap();
+        assert!(timeout(Duration::from_millis(100), async {
+            let mut extra = [0; 2048];
+            tokio::select! { r=socket.recv(&mut buf)=>r, r=forbidden.recv(&mut extra)=>r }
+        })
+        .await
+        .is_err());
     }
 }
