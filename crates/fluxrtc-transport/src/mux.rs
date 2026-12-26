@@ -1,0 +1,1330 @@
+//! Single socket owner classifies by ICE ufrag or consented tuple. Room-affine
+//! workers own all Rtc instances, clocks, and forwarding state. Control closures
+//! and the event handler execute on the owning shard and must never block.
+use crate::{
+    arena::{PacketArena, PacketLease},
+    invalid,
+    peer::{Check, Peer, PeerEvent},
+    scheduler::{preferred, Grant, Pending, BURST},
+    spsc,
+    timers::Timers,
+    turn::{TurnConfig, TurnService},
+};
+use arc_swap::ArcSwap;
+use fluxrtc_proto::{
+    ArenaStats, EgressSink, ForwardEdge, IngressPacketRef, PacketRewrite, PeerKey, RoomKey,
+    SendOutcome,
+};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use str0m::{ice::StunMessage, net::Protocol};
+use tokio::{
+    io::{AsyncReadExt, AsyncWrite},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::{mpsc, oneshot, Notify},
+    task::JoinSet,
+    time::{sleep_until, timeout},
+};
+
+type Tuple = (Protocol, SocketAddr);
+// A queued frame must not keep its own channel or registration alive.
+struct TcpLease {
+    paths: std::sync::Weak<ArcSwap<Consent>>,
+    writer: mpsc::WeakSender<Frame>,
+    addr: SocketAddr,
+    until: Instant,
+}
+impl TcpLease {
+    fn new(paths: &SharedPaths, writer: &Writer, path: Path) -> Self {
+        Self {
+            paths: Arc::downgrade(paths),
+            writer: writer.downgrade(),
+            addr: path.addr.1,
+            until: path.until,
+        }
+    }
+    fn valid(&self) -> bool {
+        let Some(shared) = self.paths.upgrade() else {
+            return false;
+        };
+        let paths = shared.load();
+        let now = Instant::now();
+        now < self.until
+            && paths.allows((Protocol::Tcp, self.addr), now)
+            && paths.writers.get(&self.addr).is_some_and(|w| {
+                self.writer
+                    .upgrade()
+                    .is_some_and(|live| live.same_channel(w))
+            })
+    }
+}
+struct Frame {
+    data: Vec<u8>,
+    grant: Option<Grant>,
+    // UDP is checked on its shard. STUN replies can precede nomination.
+    path: Option<TcpLease>,
+}
+impl Frame {
+    fn valid(&self) -> bool {
+        self.grant.as_ref().is_none_or(Grant::valid)
+            && self.path.as_ref().is_none_or(TcpLease::valid)
+    }
+}
+type Writer = mpsc::Sender<Frame>;
+type SharedPaths = Arc<ArcSwap<Consent>>;
+type Command = Box<dyn FnOnce(&mut Shard) + Send>;
+const MAX_CANDIDATES: usize = 4;
+const GRACE: Duration = Duration::from_secs(10);
+const CONSENT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct Owner {
+    shard: usize,
+    peer: PeerKey,
+}
+enum Route {
+    Inspect(usize, oneshot::Sender<ArenaStats>),
+    Register(Owner, String, SharedPaths),
+    Forget(Owner),
+    Verified(Owner, Tuple, bool, Instant, Option<Writer>),
+    Selected(Owner, Tuple, Instant),
+}
+#[derive(Default)]
+struct Routes {
+    ice: HashMap<String, Owner>,
+    owners: HashMap<Owner, (String, SharedPaths)>,
+    tuples: HashMap<Tuple, (Owner, Instant)>,
+}
+impl Routes {
+    fn lookup(&self, tuple: Tuple, now: Instant) -> Option<Owner> {
+        self.tuples
+            .get(&tuple)
+            .filter(|(_, expiry)| *expiry > now)
+            .map(|v| v.0)
+    }
+    fn apply(&mut self, cmd: Route) {
+        match cmd {
+            Route::Inspect(..) => unreachable!("handled by dispatcher"),
+            Route::Register(owner, frag, shared) => {
+                self.apply(Route::Forget(owner));
+                self.ice.insert(frag.clone(), owner);
+                self.owners.insert(owner, (frag, shared));
+            }
+            Route::Forget(owner) => {
+                if let Some((frag, shared)) = self.owners.remove(&owner) {
+                    self.ice.remove(&frag);
+                    for path in shared.swap(Arc::default()).paths() {
+                        if self.tuples.get(&path.addr).is_some_and(|v| v.0 == owner) {
+                            self.tuples.remove(&path.addr);
+                        }
+                    }
+                }
+            }
+            Route::Verified(owner, addr, nom, now, writer) => {
+                if self.lookup(addr, now).is_some_and(|other| other != owner) {
+                    return;
+                }
+                // An expired registration from another owner can be replaced.
+                if self
+                    .tuples
+                    .get(&addr)
+                    .is_some_and(|(_, expires)| *expires <= now)
+                {
+                    self.tuples.remove(&addr);
+                }
+                self.update(owner, |p| {
+                    if !p.refresh(addr, nom, now) {
+                        return false;
+                    }
+                    if let Some(w) = writer {
+                        if !nom
+                            && !p
+                                .writers
+                                .get(&addr.1)
+                                .is_some_and(|live| live.same_channel(&w))
+                        {
+                            return false;
+                        }
+                        p.writers.insert(addr.1, w);
+                    }
+                    true
+                })
+            }
+            Route::Selected(owner, addr, now) => {
+                if self.lookup(addr, now) != Some(owner) {
+                    return;
+                }
+                self.update(owner, |p| p.select(addr, now))
+            }
+        }
+    }
+    // Only the socket owner publishes routes. Rejected requests and failed
+    // channel sends cannot accidentally refresh a worker's outbound consent.
+    fn update(&mut self, owner: Owner, edit: impl FnOnce(&mut Consent) -> bool) {
+        let Some((_, shared)) = self.owners.get(&owner) else {
+            return;
+        };
+        let old = shared.load();
+        let mut next = (**old).clone();
+        if !edit(&mut next) {
+            return;
+        }
+        for path in old.paths() {
+            if self.tuples.get(&path.addr).is_some_and(|v| v.0 == owner) {
+                self.tuples.remove(&path.addr);
+            }
+        }
+        // A previously expired tuple may already have been claimed by
+        // another owner. Never republish it while refreshing a different path.
+        let mut publish = |p: &Path| {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.tuples.entry(p.addr) {
+                entry.insert((owner, p.until));
+                true
+            } else {
+                false
+            }
+        };
+        next.selected = next.selected.filter(&mut publish);
+        next.candidates.retain(publish);
+        let mut writers = std::mem::take(&mut next.writers);
+        writers.retain(|addr, _| next.paths().any(|p| p.addr == (Protocol::Tcp, *addr)));
+        next.writers = writers;
+        shared.store(Arc::new(next));
+    }
+}
+
+struct Datagram {
+    peer: PeerKey,
+    source: Tuple,
+    check: Option<Check>,
+    at: Instant,
+    bytes: PacketLease,
+    writer: Option<Writer>,
+}
+struct Inlet {
+    arena: PacketArena,
+    queue: spsc::Producer<Datagram>,
+    wake: Arc<Notify>,
+}
+struct Dispatcher {
+    routes: Routes,
+    inlets: Vec<Inlet>,
+}
+impl Dispatcher {
+    fn apply(&mut self, c: Route) {
+        match c {
+            Route::Inspect(index, reply) => {
+                let _ = reply.send(self.inlets[index].arena.stats());
+            }
+            other => self.routes.apply(other),
+        }
+    }
+    fn dispatch(&mut self, source: Tuple, bytes: &[u8], writer: Option<Writer>) {
+        let at = Instant::now();
+        let (owner, check) = if bytes.starts_with(&[0, 1]) {
+            let Ok(msg) = StunMessage::parse(bytes) else {
+                return;
+            };
+            let Some((local, _)) = msg.split_username() else {
+                return;
+            };
+            let Some(&owner) = self.routes.ice.get(local) else {
+                return;
+            };
+            (owner, Some((msg.trans_id(), msg.use_candidate())))
+        } else {
+            let Some(owner) = self.routes.lookup(source, at) else {
+                return;
+            };
+            (owner, None)
+        };
+        let inlet = &mut self.inlets[owner.shard];
+        let Ok(bytes) = inlet.arena.store(bytes) else {
+            return;
+        };
+        if inlet
+            .queue
+            .try_push(Datagram {
+                peer: owner.peer,
+                source,
+                check,
+                at,
+                bytes,
+                writer,
+            })
+            .is_ok()
+        {
+            inlet.wake.notify_one()
+        }
+    }
+    async fn run(
+        mut self,
+        socket: Arc<UdpSocket>,
+        listener: TcpListener,
+        mut routes: mpsc::Receiver<Route>,
+    ) {
+        let mut buf = vec![0; 65536];
+        let mut streams = JoinSet::new();
+        let (tx, mut frames) = mpsc::channel::<(SocketAddr, Vec<u8>, Writer)>(256);
+        loop {
+            for _ in 0..BURST {
+                let Ok(c) = routes.try_recv() else { break };
+                self.apply(c)
+            }
+            tokio::select! {
+                cmd = routes.recv() => match cmd {
+                    Some(c) => self.apply(c),
+                    None => return,
+                },
+                result = socket.readable() => {
+                    if result.is_err() { return }
+                    // An answered ICE check and its first DTLS datagram can
+                    // wake this task together. Install the route first.
+                    for _ in 0..BURST {
+                        let Ok(c) = routes.try_recv() else { break };
+                        self.apply(c);
+                    }
+                    for _ in 0..BURST {
+                        let Ok((n, src)) = socket.try_recv_from(&mut buf) else { break };
+                        self.dispatch((Protocol::Udp, src), &buf[..n], None);
+                    }
+                }
+                Ok((stream, addr)) = listener.accept(), if streams.len() < 1024 => {
+                    streams.spawn(tcp_stream(stream, addr, tx.clone()));
+                }
+                Some(_) = streams.join_next(), if !streams.is_empty() => {}
+                Some((addr, bytes, writer)) = frames.recv() => {
+                    self.dispatch((Protocol::Tcp, addr), &bytes, Some(writer));
+                }
+            }
+        }
+    }
+}
+
+async fn tcp_stream(
+    stream: TcpStream,
+    addr: SocketAddr,
+    frames: mpsc::Sender<(SocketAddr, Vec<u8>, Writer)>,
+) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    let (mut reader, writer) = stream.into_split();
+    let (send, recv) = mpsc::channel(256);
+    let read = async {
+        loop {
+            let len = timeout(CONSENT, reader.read_u16()).await?? as usize;
+            if len == 0 {
+                continue;
+            }
+            let mut bytes = vec![0; len];
+            timeout(CONSENT, reader.read_exact(&mut bytes)).await??;
+            frames
+                .send((addr, bytes, send.clone()))
+                .await
+                .map_err(|_| invalid("mux closed"))?;
+        }
+    };
+    tokio::select! {
+        r = read => r,
+        r = write_frames(writer, recv) => r,
+    }
+}
+async fn write_frames(
+    mut out: impl AsyncWrite + Unpin,
+    mut rx: mpsc::Receiver<Frame>,
+) -> io::Result<()> {
+    let mut wire = Vec::new();
+    while let Some(frame) = rx.recv().await {
+        if !frame.valid() {
+            continue;
+        }
+        let len = u16::try_from(frame.data.len()).map_err(invalid)?;
+        wire.clear();
+        wire.extend_from_slice(&len.to_be_bytes());
+        wire.extend_from_slice(&frame.data);
+        // Check on every writable wakeup, not just when dequeuing. A partial
+        // RFC 4571 frame cannot be skipped without desynchronizing the stream.
+        let mut sent = 0;
+        timeout(
+            CONSENT,
+            std::future::poll_fn(|cx| {
+                while sent < wire.len() {
+                    if !frame.valid() {
+                        return std::task::Poll::Ready(if sent == 0 {
+                            Ok(())
+                        } else {
+                            Err(invalid("revoked partial TCP frame"))
+                        });
+                    }
+                    let n = std::task::ready!(
+                        std::pin::Pin::new(&mut out).poll_write(cx, &wire[sent..])
+                    )?;
+                    if n == 0 {
+                        return std::task::Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                    }
+                    sent += n;
+                }
+                std::task::Poll::Ready(Ok(()))
+            }),
+        )
+        .await??;
+    }
+    Ok(())
+}
+
+pub struct Mux {
+    addr: SocketAddr,
+    commands: Vec<mpsc::Sender<Command>>,
+    updates: mpsc::Sender<Route>,
+    _tasks: JoinSet<()>,
+}
+impl Mux {
+    /// One concrete advertised interface per listener. UDP and passive TCP
+    /// use the same port. A port of zero requests an ephemeral port.
+    pub async fn bind(
+        addr: SocketAddr,
+        count: usize,
+        handler: impl Fn(&mut Shard, RoomKey, PeerKey, PeerEvent) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let handler = Arc::new(handler);
+        Self::bind_with(addr, count, move |_| {
+            let callback = handler.clone();
+            move |s: &mut Shard, r, p, e| callback(s, r, p, e)
+        })
+        .await
+    }
+    /// Each factory invocation can capture an independent mutable router.
+    pub async fn bind_with<H>(
+        addr: SocketAddr,
+        count: usize,
+        mut factory: impl FnMut(usize) -> H,
+    ) -> io::Result<Self>
+    where
+        H: FnMut(&mut Shard, RoomKey, PeerKey, PeerEvent) + Send + 'static,
+    {
+        if !(1..=256).contains(&count) || addr.ip().is_unspecified() {
+            return Err(invalid("expected advertised address and 1..=256 shards"));
+        }
+        let udp = std::net::UdpSocket::bind(addr)?;
+        udp.set_nonblocking(true)?;
+        let sock = socket2::SockRef::from(&udp);
+        let _ = sock.set_recv_buffer_size(4 << 20);
+        let _ = sock.set_send_buffer_size(4 << 20);
+        let socket = Arc::new(UdpSocket::from_std(udp)?);
+        let addr = socket.local_addr()?;
+        let listener = TcpListener::bind(addr).await?;
+        let (updates, rx) = mpsc::channel(4096);
+        let mut tasks = JoinSet::new();
+        let mut commands = Vec::new();
+        let mut inlets = Vec::new();
+        for index in 0..count {
+            let (queue, incoming) = spsc::channel(1024);
+            let wake = Arc::new(Notify::new());
+            inlets.push(Inlet {
+                queue,
+                arena: PacketArena::new(256, 1024, 16),
+                wake: wake.clone(),
+            });
+            let (tx, control) = mpsc::channel(256);
+            commands.push(tx);
+            let worker = Shard {
+                index,
+                count,
+                addr,
+                socket: socket.clone(),
+                routes: updates.clone(),
+                timers: Timers::default(),
+                peers: HashMap::new(),
+                ready: VecDeque::new(),
+                queued: HashSet::new(),
+                incoming,
+                wake,
+                blocked: None,
+                dirty: HashSet::new(),
+                dropped: spsc::Padded::default(),
+            };
+            tasks.spawn(worker.run(control, factory(index)));
+        }
+        tasks.spawn(
+            Dispatcher {
+                routes: Routes::default(),
+                inlets,
+            }
+            .run(socket, listener, rx),
+        );
+        Ok(Self {
+            addr,
+            commands,
+            updates,
+            _tasks: tasks,
+        })
+    }
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+    pub async fn turn(&self, port: u16, secret: String) -> io::Result<TurnService> {
+        TurnService::bind(
+            self.addr.ip(),
+            TurnConfig {
+                advertised_ips: vec![self.addr.ip()],
+                udp_mux_port: self.addr.port(),
+                stun_turn_port: port,
+                turn_secret: secret,
+            },
+        )
+        .await
+    }
+    pub async fn arena_stats(&self, room: RoomKey) -> io::Result<ArenaStats> {
+        let (tx, rx) = oneshot::channel();
+        self.updates
+            .send(Route::Inspect(self.shard_for(room), tx))
+            .await
+            .map_err(|_| invalid("dispatcher offline"))?;
+        rx.await.map_err(invalid)
+    }
+    pub fn shard_for(&self, room: RoomKey) -> usize {
+        room.index() % self.commands.len()
+    }
+    /// Control-plane only. Media fanout runs in the callback, not through this channel.
+    pub async fn call<T: Send + 'static>(
+        &self,
+        room: RoomKey,
+        f: impl FnOnce(&mut Shard) -> T + Send + 'static,
+    ) -> io::Result<T> {
+        let (send, rx) = oneshot::channel();
+        self.commands[self.shard_for(room)]
+            .send(Box::new(move |s| {
+                let _ = send.send(f(s));
+            }))
+            .await
+            .map_err(|_| invalid("shard offline"))?;
+        rx.await.map_err(invalid)
+    }
+}
+#[derive(Clone, Copy)]
+struct Path {
+    addr: Tuple,
+    consent: Instant,
+    until: Instant,
+}
+#[derive(Default, Clone)]
+struct Consent {
+    // Only an observed non-STUN transmit selects a path. Nominations
+    // cannot evict it before its own consent expires.
+    selected: Option<Path>,
+    candidates: VecDeque<Path>,
+    writers: HashMap<SocketAddr, Writer>,
+}
+impl Consent {
+    fn paths(&self) -> impl Iterator<Item = Path> + '_ {
+        self.selected
+            .into_iter()
+            .chain(self.candidates.iter().copied())
+    }
+    fn path(&self, addr: Tuple, now: Instant) -> Option<Path> {
+        self.paths().find(|p| p.addr == addr && p.until > now)
+    }
+    fn allows(&self, addr: Tuple, now: Instant) -> bool {
+        self.path(addr, now).is_some()
+    }
+    fn prune(&mut self, now: Instant) {
+        self.selected = self.selected.filter(|p| p.until > now);
+        self.candidates.retain(|p| p.until > now);
+    }
+    fn shorten_candidates(&mut self, now: Instant) {
+        for candidate in &mut self.candidates {
+            candidate.until = candidate.until.min(now + GRACE);
+        }
+    }
+    fn refresh(&mut self, addr: Tuple, nom: bool, now: Instant) -> bool {
+        self.prune(now);
+        let path = Path {
+            addr,
+            consent: now + CONSENT,
+            until: now + CONSENT,
+        };
+        if self.selected.is_some_and(|p| p.addr == addr) {
+            self.selected = Some(path);
+            return true;
+        }
+        if let Some(i) = self.candidates.iter().position(|p| p.addr == addr) {
+            self.candidates.remove(i);
+        } else if !nom {
+            return false;
+        }
+        self.shorten_candidates(now);
+        self.candidates.push_front(path);
+        self.candidates.truncate(MAX_CANDIDATES);
+        true
+    }
+    // Promotion restores the original consent deadline, never a fresh lease.
+    fn select(&mut self, addr: Tuple, now: Instant) -> bool {
+        self.prune(now);
+        let Some(i) = self.candidates.iter().position(|p| p.addr == addr) else {
+            return false;
+        };
+        let mut path = self.candidates.remove(i).unwrap();
+        path.until = path.consent;
+        if let Some(old) = self.selected.replace(path) {
+            self.candidates.push_front(old);
+        }
+        self.shorten_candidates(now);
+        true
+    }
+}
+struct Member {
+    room: RoomKey,
+    peer: Peer,
+    consent: SharedPaths,
+    frag: String,
+    // Only STUN replies may use provisional writers. Media uses registered paths.
+    probes: HashMap<SocketAddr, Writer>,
+}
+struct Blocked {
+    key: PeerKey,
+    dst: SocketAddr,
+    frame: Frame,
+    at: Instant,
+}
+pub struct Shard {
+    pub index: usize,
+    count: usize,
+    addr: SocketAddr,
+    socket: Arc<UdpSocket>,
+    routes: mpsc::Sender<Route>,
+    timers: Timers,
+    peers: HashMap<PeerKey, Member>,
+    incoming: spsc::Consumer<Datagram>,
+    wake: Arc<Notify>,
+    ready: VecDeque<PeerKey>,
+    queued: HashSet<PeerKey>,
+    blocked: Option<Blocked>,
+    dirty: HashSet<PeerKey>,
+    dropped: spsc::Padded<u64>,
+}
+impl Shard {
+    pub fn dropped(&self) -> u64 {
+        self.dropped.0
+    }
+    fn owner(&self, peer: PeerKey) -> Owner {
+        Owner {
+            shard: self.index,
+            peer,
+        }
+    }
+    pub fn join(&mut self, room: RoomKey, key: PeerKey, red: bool) -> io::Result<()> {
+        if room == RoomKey::INVALID
+            || room.index() % self.count != self.index
+            || key == PeerKey::INVALID
+            || self.peers.keys().any(|k| k.slot == key.slot)
+        {
+            return Err(invalid("invalid room or occupied peer slot"));
+        }
+        let mut peer = Peer::new(key, true, red, Instant::now())?;
+        peer.add_host(self.addr, false)?;
+        peer.add_host(self.addr, true)?;
+        let frag = peer.ufrag();
+        let registration = self.routes.try_reserve().map_err(invalid)?;
+        if !self.timers.update(key, peer.deadline()) {
+            return Err(invalid("stale peer generation"));
+        }
+        let consent = SharedPaths::default();
+        registration.send(Route::Register(
+            self.owner(key),
+            frag.clone(),
+            consent.clone(),
+        ));
+        self.peers.insert(
+            key,
+            Member {
+                room,
+                peer,
+                consent,
+                frag,
+                probes: HashMap::new(),
+            },
+        );
+        self.schedule(key);
+        Ok(())
+    }
+    pub fn leave(&mut self, key: PeerKey) -> io::Result<()> {
+        let permit = self.routes.try_reserve().map_err(invalid)?;
+        self.peers.remove(&key);
+        self.timers.retire(key);
+        self.dirty.remove(&key);
+        permit.send(Route::Forget(self.owner(key)));
+        Ok(())
+    }
+    /// Apply SDP, bind downlinks or query telemetry. ICE restarts replace all routes.
+    pub fn with_peer<T>(
+        &mut self,
+        key: PeerKey,
+        f: impl FnOnce(&mut Peer) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let owner = self.owner(key);
+        let member = self
+            .peers
+            .get_mut(&key)
+            .ok_or_else(|| invalid("peer missing"))?;
+        let result = f(&mut member.peer);
+        let frag = member.peer.ufrag();
+        if frag != member.frag {
+            member.consent = SharedPaths::default();
+            self.routes
+                .try_send(Route::Register(owner, frag.clone(), member.consent.clone()))
+                .map_err(invalid)?;
+            member.frag = frag;
+            member.probes.clear();
+        }
+        self.schedule(key);
+        result
+    }
+    fn schedule(&mut self, key: PeerKey) {
+        if self.peers.contains_key(&key) {
+            self.dirty.insert(key);
+            if self.queued.insert(key) {
+                self.ready.push_back(key)
+            }
+        }
+    }
+    fn input(&mut self, d: Datagram) {
+        let owner = self.owner(d.peer);
+        let Some(member) = self.peers.get_mut(&d.peer) else {
+            return;
+        };
+        let (proto, source) = d.source;
+        if let Ok(Some(nom)) =
+            member
+                .peer
+                .receive_routed(Instant::now(), proto, source, self.addr, &d.bytes, d.check)
+        {
+            if let Some(w) = d.writer.as_ref() {
+                if member.probes.len() < BURST {
+                    member.probes.insert(source, w.clone());
+                }
+            }
+            if self
+                .routes
+                .try_send(Route::Verified(owner, d.source, nom, d.at, d.writer))
+                .is_err()
+            {
+                self.dropped.0 += 1
+            }
+        }
+        self.schedule(d.peer);
+    }
+    fn retry_udp(&mut self) {
+        let Some(p) = self.blocked.take() else { return };
+        if p.at.elapsed() > Duration::from_millis(100)
+            || !p.frame.valid()
+            || !self.peers.get(&p.key).is_some_and(|m| {
+                p.frame.data.starts_with(&[1, 1])
+                    || m.consent
+                        .load()
+                        .allows((Protocol::Udp, p.dst), Instant::now())
+            })
+        {
+            self.dropped.0 += 1;
+        } else if let Err(e) = self.socket.try_send_to(&p.frame.data, p.dst) {
+            if e.kind() == io::ErrorKind::WouldBlock {
+                self.blocked = Some(p)
+            } else {
+                self.dropped.0 += 1
+            }
+        }
+    }
+    fn flush(&mut self, key: PeerKey) {
+        if self.blocked.is_some() {
+            return;
+        }
+        let owner = self.owner(key);
+        let Some(m) = self.peers.get_mut(&key) else {
+            return;
+        };
+        let now = Instant::now();
+        let paths = m.consent.load();
+        let mut transmitting = None;
+        for _ in 0..BURST {
+            let Some(Pending { tx, grant }) = m.peer.next_pending(now) else {
+                break;
+            };
+            let dest = (tx.proto, tx.destination);
+            let stun = tx.contents.starts_with(&[1, 1]) || tx.contents.starts_with(&[1, 17]);
+            let path = if stun {
+                None
+            } else {
+                let Some(path) = paths.path(dest, now) else {
+                    self.dropped.0 += 1;
+                    continue;
+                };
+                transmitting = Some(dest);
+                Some(path)
+            };
+            let mut frame = Frame {
+                data: tx.contents.into(),
+                grant,
+                path: None,
+            };
+            if tx.proto == Protocol::Tcp {
+                let writer = if stun {
+                    m.probes.get(&tx.destination)
+                } else {
+                    None
+                }
+                .or_else(|| paths.writers.get(&tx.destination));
+                let Some(writer) = writer else {
+                    self.dropped.0 += 1;
+                    continue;
+                };
+                frame.path = path.map(|p| TcpLease::new(&m.consent, writer, p));
+                if writer.try_send(frame).is_err() {
+                    self.dropped.0 += 1
+                }
+            } else if let Err(e) = self.socket.try_send_to(&frame.data, tx.destination) {
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    self.blocked = Some(Blocked {
+                        key,
+                        dst: tx.destination,
+                        frame,
+                        at: now,
+                    });
+                    break;
+                }
+                self.dropped.0 += 1;
+            }
+        }
+        if let Some(dest) =
+            transmitting.filter(|&addr| paths.selected.is_none_or(|p| p.addr != addr))
+        {
+            let _ = self.routes.try_send(Route::Selected(owner, dest, now));
+        }
+        if m.peer.queue_empty() {
+            m.probes.clear()
+        }
+    }
+    async fn run(
+        mut self,
+        mut rx: mpsc::Receiver<Command>,
+        mut callback: impl FnMut(&mut Shard, RoomKey, PeerKey, PeerEvent),
+    ) {
+        // Order only the current bounded batch, retaining FIFO within each lane.
+        // An in-order datagram never waits for the batch to fill.
+        let mut lanes: [VecDeque<Datagram>; 3] =
+            std::array::from_fn(|_| VecDeque::with_capacity(BURST));
+        loop {
+            let now = Instant::now();
+            let deadline = self
+                .timers
+                .deadline()
+                .unwrap_or(now + Duration::from_secs(60));
+            tokio::select! {
+                cmd = rx.recv() => match cmd {
+                    Some(f) => f(&mut self),
+                    None => return,
+                },
+                _ = self.wake.notified() => {},
+                _ = sleep_until(deadline.into()) => {},
+                _ = tokio::task::yield_now(), if !self.ready.is_empty() && self.blocked.is_none() => {},
+                _ = self.socket.writable(), if self.blocked.is_some() => self.retry_udp(),
+            }
+            for i in 0..BURST {
+                let Some(d) = self.incoming.try_pop() else {
+                    break;
+                };
+                if let Some(m) = self.peers.get(&d.peer) {
+                    lanes[m.peer.priority(&d.bytes) as usize].push_back(d);
+                }
+                if i == BURST - 1 {
+                    self.wake.notify_one()
+                }
+            }
+            for i in 0..BURST {
+                let Some(d) = lanes[preferred(i)]
+                    .pop_front()
+                    .or_else(|| lanes.iter_mut().find_map(VecDeque::pop_front))
+                else {
+                    break;
+                };
+                self.input(d);
+            }
+            for _ in 0..BURST {
+                let Some(key) = self.timers.pop_due(Instant::now()) else {
+                    break;
+                };
+                if let Some(m) = self.peers.get_mut(&key) {
+                    // A packet earlier in this batch may have rearmed it.
+                    if m.peer.deadline() > Instant::now() {
+                        self.dirty.insert(key);
+                        continue;
+                    }
+                    if m.peer.timeout(Instant::now()).is_err() {
+                        let _ = self.leave(key);
+                    } else {
+                        self.schedule(key)
+                    }
+                }
+            }
+            for _ in 0..self.ready.len().min(BURST) {
+                let key = self.ready.pop_front().unwrap();
+                self.queued.remove(&key);
+                for _ in 0..BURST {
+                    let Some((room, event)) = self
+                        .peers
+                        .get_mut(&key)
+                        .and_then(|m| Some((m.room, m.peer.event()?)))
+                    else {
+                        break;
+                    };
+                    callback(&mut self, room, key, event);
+                }
+                self.flush(key);
+                if self.peers.get(&key).is_some_and(|m| m.peer.has_pending()) {
+                    self.schedule(key)
+                }
+            }
+            // Coalesce all RTP fanout, callbacks and timeouts in this batch.
+            for key in self.dirty.drain() {
+                if let Some(m) = self.peers.get(&key) {
+                    self.timers.update(key, m.peer.deadline());
+                }
+            }
+        }
+    }
+    /// Pass this sink to the router when it borrows an Inbound payload. All
+    /// subscribers share its Arc until SRTP encryption or RED repacketization.
+    pub fn fanout<'a>(&'a mut self, payload: &'a Arc<[u8]>) -> Fanout<'a> {
+        Fanout {
+            shard: self,
+            payload,
+        }
+    }
+    fn send(
+        &mut self,
+        e: &ForwardEdge,
+        p: &IngressPacketRef<'_>,
+        r: PacketRewrite,
+        payload: Arc<[u8]>,
+    ) -> SendOutcome {
+        let key = e.downlink.peer;
+        let Some(member) = self.peers.get_mut(&key).filter(|m| m.room == p.room) else {
+            return SendOutcome::PeerMissing;
+        };
+        let outcome = member.peer.forward(e, p, r, payload);
+        self.schedule(key);
+        outcome
+    }
+}
+pub struct Fanout<'a> {
+    shard: &'a mut Shard,
+    payload: &'a Arc<[u8]>,
+}
+impl EgressSink for Fanout<'_> {
+    fn try_send(
+        &mut self,
+        e: &ForwardEdge,
+        p: &IngressPacketRef<'_>,
+        r: PacketRewrite,
+    ) -> SendOutcome {
+        if !std::ptr::eq(p.payload, self.payload.as_ref()) {
+            return SendOutcome::Expired;
+        }
+        self.shard.send(e, p, r, self.payload.clone())
+    }
+}
+impl EgressSink for Shard {
+    fn try_send(
+        &mut self,
+        e: &ForwardEdge,
+        p: &IngressPacketRef<'_>,
+        r: PacketRewrite,
+    ) -> SendOutcome {
+        self.send(e, p, r, p.payload.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    #[derive(Default)]
+    struct Writes(Vec<Vec<u8>>, bool);
+    impl AsyncWrite for Writes {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if std::mem::take(&mut self.1) {
+                return Poll::Pending;
+            }
+            self.0.push(data.to_vec());
+            Poll::Ready(Ok(data.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    #[tokio::test]
+    async fn single_write_for_each_rfc4571_frame() {
+        let (tx, rx) = mpsc::channel(256);
+        tx.try_send(Frame {
+            data: vec![1, 2, 3],
+            grant: None,
+            path: None,
+        })
+        .unwrap();
+        tx.try_send(Frame {
+            data: vec![9; 65535],
+            grant: None,
+            path: None,
+        })
+        .unwrap();
+        drop(tx);
+        let mut capture = Writes::default();
+        write_frames(&mut capture, rx).await.unwrap();
+        assert_eq!(capture.0.len(), 2);
+        assert_eq!(capture.0[0], [0, 3, 1, 2, 3]);
+        assert_eq!(&capture.0[1][..2], &[255, 255]);
+        assert_eq!(capture.0[1].len(), 65537);
+    }
+    #[test]
+    fn outbound_consent_requires_nomination_and_refresh() {
+        let mut permit = Consent::default();
+        let a = (Protocol::Udp, "127.0.0.1:7000".parse().unwrap());
+        let b = (Protocol::Udp, "127.0.0.1:7001".parse().unwrap());
+        let now = Instant::now();
+        permit.refresh(a, false, now);
+        assert!(!permit.allows(a, now));
+        permit.refresh(a, true, now);
+        permit.refresh(b, true, now);
+        assert!(permit.allows(a, now));
+        assert!(!permit.allows(a, now + GRACE));
+        permit.refresh(b, false, now + GRACE);
+        assert!(permit.allows(b, now + CONSENT));
+        assert!(!permit.allows(b, now + CONSENT + GRACE));
+    }
+    #[test]
+    fn consent_and_nomination_retire_only_the_old_path() {
+        let owner = Owner {
+            peer: PeerKey::new(0, 1),
+            shard: 1,
+        };
+        let first = (Protocol::Udp, "127.0.0.1:9090".parse().unwrap());
+        let second = (Protocol::Udp, "127.0.0.1:9091".parse().unwrap());
+        let mut routes = Routes::default();
+        let now = Instant::now();
+        routes.apply(Route::Register(owner, "abc".into(), SharedPaths::default()));
+        routes.apply(Route::Verified(owner, first, true, now, None));
+        routes.apply(Route::Verified(owner, second, false, now, None));
+        assert_eq!(routes.lookup(first, now), Some(owner));
+        assert_eq!(routes.lookup(second, now), None);
+        assert_eq!(routes.lookup((Protocol::Tcp, first.1), now), None);
+        routes.apply(Route::Verified(owner, second, true, now, None));
+        assert_eq!(routes.lookup(first, now), Some(owner));
+        assert_eq!(routes.lookup(first, now + GRACE), None);
+        assert_eq!(routes.lookup(second, now + GRACE), Some(owner));
+        assert_eq!(routes.lookup(second, now + CONSENT), None);
+        routes.apply(Route::Forget(owner));
+        assert!(routes.tuples.is_empty());
+    }
+    #[tokio::test]
+    async fn revoked_earpiece_cannot_escape_blocked_udp_tcp_or_peer_queues() {
+        use crate::tests::{address, connected_pair, edge, forward_scoped};
+        use fluxrtc_proto::{ScopeEpoch, VoiceScope};
+        use std::future::Future;
+        let mux = Mux::bind(address(0), 1, |_, _, _, _| {}).await.unwrap();
+        let sink = UdpSocket::bind(address(0)).await.unwrap();
+        let dst = sink.local_addr().unwrap();
+        let (mut peer, _remote, mid) = connected_pair(false);
+        let (e, r, _) = edge(&mut peer, mid);
+        let private = VoiceScope::EarPiece {
+            agent_id: "a".into(),
+            owner_peer_id: "b".into(),
+            owner_device_id: None,
+            scope_epoch: ScopeEpoch(2),
+        };
+        for i in 1..=4 {
+            assert_eq!(
+                forward_scoped(&mut peer, &e, r, i, &private),
+                SendOutcome::Queued
+            );
+        }
+        let mut next = || loop {
+            let Pending { tx, grant } = peer.next_pending(Instant::now()).unwrap();
+            if grant.is_some() {
+                break Frame {
+                    data: tx.contents.into(),
+                    grant,
+                    path: None,
+                };
+            }
+        };
+        let blocked = Blocked {
+            key: e.downlink.peer,
+            dst,
+            frame: next(),
+            at: Instant::now(),
+        };
+        let (tx, rx) = mpsc::channel(2);
+        tx.try_send(next()).unwrap();
+        tx.try_send(next()).unwrap();
+        drop(tx);
+        assert!(!peer.queue_empty());
+        let mut capture = Writes(vec![], true);
+        {
+            let mut writer = std::pin::pin!(write_frames(&mut capture, rx));
+            std::future::poll_fn(|cx| {
+                assert!(writer.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert!(blocked.frame.valid());
+            peer.unbind(e.downlink);
+            assert!(!blocked.frame.valid());
+            assert!(peer.queue_empty());
+            // A new grant on the same SSRC must never resurrect old frames.
+            assert_eq!(edge(&mut peer, mid).0.dst_ssrc, e.dst_ssrc);
+            writer.await.unwrap();
+        }
+        assert!(capture.0.is_empty());
+        let room = RoomKey::new(1, 1);
+        mux.call(room, move |s| {
+            let key = peer.key();
+            s.join(room, key, false).unwrap();
+            let mut path = Consent::default();
+            path.refresh((Protocol::Udp, dst), true, Instant::now());
+            s.peers[&key].consent.store(Arc::new(path));
+            s.blocked = Some(blocked);
+            s.retry_udp();
+            assert!(s.blocked.is_none());
+            assert_eq!(s.dropped(), 1);
+        })
+        .await
+        .unwrap();
+        assert!(
+            timeout(Duration::from_millis(50), sink.recv(&mut [0; 2048]))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn tcp_probe_and_conflicting_registration_do_not_replace_writer() {
+        let owner = Owner {
+            shard: 0,
+            peer: PeerKey::new(1, 1),
+        };
+        let other = Owner { shard: 1, ..owner };
+        let live = SharedPaths::default();
+        let rejected = SharedPaths::default();
+        let mut routes = Routes::default();
+        routes.apply(Route::Register(owner, "a".into(), live.clone()));
+        routes.apply(Route::Register(other, "b".into(), rejected.clone()));
+        let now = Instant::now();
+        let first = (Protocol::Tcp, crate::tests::address(9000));
+        let second = (Protocol::Tcp, crate::tests::address(9001));
+        let (active, _rx) = mpsc::channel(2);
+        let (probe, _rx2) = mpsc::channel(2);
+        routes.apply(Route::Verified(
+            owner,
+            first,
+            true,
+            now,
+            Some(active.clone()),
+        ));
+        routes.apply(Route::Verified(
+            owner,
+            second,
+            false,
+            now,
+            Some(probe.clone()),
+        ));
+        routes.apply(Route::Verified(
+            other,
+            first,
+            true,
+            now,
+            Some(probe.clone()),
+        ));
+        routes.apply(Route::Verified(
+            owner,
+            first,
+            false,
+            now,
+            Some(probe.clone()),
+        ));
+        assert!(rejected.load().writers.is_empty());
+        assert_eq!(live.load().writers.len(), 1);
+        assert!(live.load().writers[&first.1].same_channel(&active));
+        routes.apply(Route::Verified(
+            owner,
+            second,
+            true,
+            now,
+            Some(probe.clone()),
+        ));
+        assert!(live.load().writers[&second.1].same_channel(&probe));
+        assert!(live.load().writers[&first.1].same_channel(&active));
+    }
+
+    #[test]
+    fn selected_prior_tuple_outlives_six_second_ice_preference_window() {
+        let now = Instant::now();
+        let owner = Owner {
+            shard: 0,
+            peer: PeerKey::new(1, 1),
+        };
+        let mut routes = Routes::default();
+        let first = (Protocol::Udp, crate::tests::address(9000));
+        let second = (Protocol::Udp, crate::tests::address(9001));
+        routes.apply(Route::Register(owner, "abc".into(), SharedPaths::default()));
+        routes.apply(Route::Verified(owner, first, true, now, None));
+        routes.apply(Route::Verified(owner, second, true, now, None));
+        let later = now + Duration::from_millis(9999);
+        assert_eq!(routes.lookup(first, later), Some(owner));
+        routes.apply(Route::Selected(owner, first, later));
+        assert_eq!(routes.lookup(first, later + GRACE), Some(owner));
+        assert_eq!(routes.lookup(second, later + GRACE), None);
+        assert_eq!(routes.lookup(first, now + CONSENT), None);
+    }
+
+    #[test]
+    fn old_consent_refresh_cannot_reclaim_reassigned_tuple() {
+        let first = Owner {
+            shard: 0,
+            peer: PeerKey::new(1, 1),
+        };
+        let other = Owner { shard: 1, ..first };
+        let mut routes = Routes::default();
+        let a = (Protocol::Udp, crate::tests::address(9000));
+        let b = (Protocol::Udp, crate::tests::address(9001));
+        let now = Instant::now();
+        let later = now + GRACE;
+        routes.apply(Route::Register(first, "a".into(), SharedPaths::default()));
+        routes.apply(Route::Register(other, "b".into(), SharedPaths::default()));
+        routes.apply(Route::Verified(first, a, true, now, None));
+        routes.apply(Route::Verified(first, b, true, now, None));
+        routes.apply(Route::Verified(other, a, true, later, None));
+        routes.apply(Route::Verified(first, b, false, later, None));
+        assert_eq!(routes.lookup(a, later), Some(other));
+        assert_eq!(routes.lookup(b, later), Some(first));
+    }
+
+    #[test]
+    fn selected_path_is_outside_bounded_nomination_history() {
+        let now = Instant::now();
+        let owner = Owner {
+            shard: 0,
+            peer: PeerKey::new(1, 1),
+        };
+        let paths = SharedPaths::default();
+        let mut routes = Routes::default();
+        let addr = |port| (Protocol::Udp, crate::tests::address(port));
+        routes.apply(Route::Register(owner, "host".into(), paths.clone()));
+        routes.apply(Route::Verified(owner, addr(9000), true, now, None));
+        routes.apply(Route::Selected(owner, addr(9000), now));
+        for port in 9001..=9010 {
+            routes.apply(Route::Verified(owner, addr(port), true, now, None));
+        }
+        assert_eq!(routes.tuples.len(), 1 + MAX_CANDIDATES);
+        assert_eq!(routes.lookup(addr(9001), now), None);
+        assert_eq!(paths.load().selected.unwrap().addr, addr(9000));
+        assert_eq!(routes.lookup(addr(9000), now + GRACE), Some(owner));
+        assert_eq!(routes.lookup(addr(9000), now + CONSENT), None);
+        let switched = now + GRACE;
+        routes.apply(Route::Selected(owner, addr(9010), switched));
+        assert_eq!(paths.load().selected.unwrap().addr, addr(9010));
+        assert_eq!(routes.lookup(addr(9000), switched + GRACE), None);
+    }
+
+    // Use a one-byte socket so we can suspend the writer before the length
+    // prefix or halfway through it, independently of downlink revocation.
+    async fn blocked_tcp_path(expire: bool, partial: bool) {
+        use std::future::Future;
+        use tokio::io::{duplex, AsyncWriteExt};
+        let owner = Owner {
+            shard: 0,
+            peer: PeerKey::new(1, 1),
+        };
+        let addr = (Protocol::Tcp, crate::tests::address(9876));
+        let paths = SharedPaths::default();
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut routes = Routes::default();
+        routes.apply(Route::Register(owner, "host".into(), paths.clone()));
+        let now = Instant::now();
+        let verified = if expire {
+            now - CONSENT + Duration::from_millis(80)
+        } else {
+            now
+        };
+        routes.apply(Route::Verified(
+            owner,
+            addr,
+            true,
+            verified,
+            Some(tx.clone()),
+        ));
+        let path = paths.load().path(addr, now).unwrap();
+        let grant = Grant::new();
+        let frame = Frame {
+            data: vec![1, 2, 3],
+            grant: Some(grant.clone()),
+            path: Some(TcpLease::new(&paths, &tx, path)),
+        };
+        assert!(frame.valid());
+        tx.try_send(frame).unwrap();
+        rx.close();
+        let (mut out, mut sink) = duplex(1);
+        if !partial {
+            out.write_all(&[9]).await.unwrap();
+        }
+        let mut writer = std::pin::pin!(write_frames(out, rx));
+        std::future::poll_fn(|cx| {
+            assert!(writer.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        if expire {
+            sleep_until(path.until.into()).await;
+            assert!(!paths.load().allows(addr, Instant::now()));
+        } else {
+            let (replacement, _rx) = mpsc::channel(1);
+            routes.apply(Route::Verified(
+                owner,
+                addr,
+                true,
+                Instant::now(),
+                Some(replacement),
+            ));
+            assert!(paths.load().allows(addr, Instant::now()));
+            assert!(!paths.load().writers[&addr.1].same_channel(&tx));
+        }
+        assert!(grant.valid());
+        assert_eq!(sink.read_u8().await.unwrap(), if partial { 0 } else { 9 });
+        let result = timeout(Duration::from_secs(1), writer).await.unwrap();
+        assert_eq!(result.is_err(), partial);
+        assert_eq!(sink.read(&mut [0; 8]).await.unwrap(), 0);
+    }
+    #[tokio::test]
+    async fn tcp_consent_expires_while_writable_is_pending() {
+        blocked_tcp_path(true, false).await;
+    }
+    #[tokio::test]
+    async fn tcp_replaced_connection_discards_full_frame() {
+        blocked_tcp_path(false, false).await;
+    }
+    #[tokio::test]
+    async fn tcp_replaced_connection_closes_partial_frame() {
+        blocked_tcp_path(false, true).await;
+    }
+}

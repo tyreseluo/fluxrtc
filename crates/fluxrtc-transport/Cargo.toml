@@ -9,17 +9,17 @@ description = "Room-sharded str0m WebRTC transport, 128B-padded SPSC queues, tie
 [features]
 default = ["hw-crypto"]
 hw-crypto = ["str0m/aws-lc-rs"]
-pure-rust = []
+pure-rust = ["dep:rind-str0m"]
 
 [dependencies]
 arc-swap.workspace = true
 base64.workspace = true
 crossbeam-queue.workspace = true
-fluxrtc-core.workspace = true
+fluxrtc-core = { workspace = true, optional = true }
 fluxrtc-proto.workspace = true
 hmac.workspace = true
 rand.workspace = true
-rind-str0m.workspace = true
+rind-str0m = { workspace = true, optional = true }
 sha1.workspace = true
 socket2.workspace = true
 str0m.workspace = true
