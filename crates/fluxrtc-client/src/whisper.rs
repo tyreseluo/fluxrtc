@@ -1,12 +1,12 @@
 //! One controller per microphone, owned by the serial capture/encoding driver.
 //! Keep consuming hardware capture while muted. Never synthesize samples to
 //! advance the tail. For grant validation use ticks in the issuer's clock domain.
-//! The driver must send synchronously from dispatch/retransmit and transmit the
-//! epoch returned by end_whisper to signaling. Do not cache packets downstream.
+//! Send synchronously from dispatch/retransmit. Drain take_pending_revocation
+//! after each driver tick (including poll during capture stalls) and signal any
+//! epoch returned by it or end_whisper. Do not cache packets downstream.
 use crate::red_uplink::{RedError, RedUplinkController, UplinkPacket};
 use fluxrtc_proto::{
-    GrantError, RoomEpoch, ScopeEpoch, SignedWhisperGrant, Tick, VerifiedWhisperGrant,
-    WHISPER_TAIL_GUARD_SAMPLES_48K,
+    RoomEpoch, ScopeEpoch, SignedWhisperGrant, Tick, WHISPER_TAIL_GUARD_SAMPLES_48K,
 };
 use std::{
     collections::VecDeque,
@@ -100,7 +100,7 @@ pub struct WhisperUplinkController<E = ()> {
     state: State,
     prior_public_mic_enabled: bool,
     host_force_muted: bool,
-    targets: Vec<String>,
+    pending_revocation: Option<ScopeEpoch>,
     request: WhisperRequestId,
     expires: Tick,
     public_red: Option<u8>,
@@ -138,7 +138,7 @@ impl<E: Default> WhisperUplinkController<E> {
             } else {
                 State::PublicMuted
             },
-            targets: Vec::new(),
+            pending_revocation: None,
             request: WhisperRequestId(0),
             expires: Tick::ZERO,
             public_red: None,
@@ -208,62 +208,48 @@ impl<E: Default> WhisperUplinkController<E> {
         self.local.clear();
         self.local.reserve_exact(LOCAL_SAMPLES);
         self.local_dsp.reset();
-        self.targets = targets;
         self.requested = now;
         self.deadline = now.saturating_add_us(ACK_TIMEOUT_US);
-        if !self.targets.is_empty() {
+        if !targets.is_empty() {
             self.state = State::AwaitingGrant
         }
         Some(self.request)
     }
 
-    /// Handle an authenticated issuance event. The verifier must check the
-    /// signed capability in a trusted context. Never substitute the current
-    /// request ID for an ID missing from a signaling response.
+    /// Only accept a receipt from this session's authenticated signaling channel.
+    /// Echo the returned opaque grant in ActivateWhisperTrack with the same
+    /// request ID. Only the server verifies the MAC, owner and target bindings.
+    /// Never substitute the current ID for a missing ID in a receipt.
     pub fn on_whisper_grant_issued(
         &mut self,
         request: WhisperRequestId,
-        signed: &SignedWhisperGrant,
+        dedicated_mid: &str,
         epoch: ScopeEpoch,
+        expires_at_us: u64,
+        grant: SignedWhisperGrant,
         now: Tick,
-        verify: impl FnOnce(&SignedWhisperGrant) -> Result<VerifiedWhisperGrant, GrantError>,
-    ) -> bool {
+    ) -> Option<SignedWhisperGrant> {
         self.poll(now);
         if request != self.request || self.state != State::AwaitingGrant {
-            return false;
+            return None;
         }
-        match verify(signed) {
-            Ok(grant) if grant.claims().scope_epoch == epoch => self.accept_grant(&grant, now),
-            _ => {
-                self.grant_failed(request);
-                false
-            }
-        }
-    }
-
-    // Issuance reserves the epoch. Neither this helper nor the grant alone
-    // can enable the wire encoder.
-    fn accept_grant(&mut self, grant: &VerifiedWhisperGrant, now: Tick) -> bool {
-        let c = grant.claims();
-        if c.room_id != self.binding.room_id
-            || c.room_epoch != self.binding.room_epoch
-            || c.owner_peer_id != self.binding.owner_peer_id
-            || c.dedicated_mid != self.binding.dedicated_mid
-            || c.target_agent_ids != self.targets
-            || c.issued_at_us < self.requested.0
-            || c.issued_at_us > now.0
-            || now.0 >= c.expires_at_us
-            || self.highest_epoch.is_some_and(|e| c.scope_epoch <= e)
+        let expires = Tick(expires_at_us);
+        if dedicated_mid != self.binding.dedicated_mid
+            || now < self.requested
+            || now >= expires
+            || self.highest_epoch.is_some_and(|old| epoch <= old)
+            || grant.payload_b64.is_empty()
+            || grant.mac_b64.is_empty()
         {
-            self.grant_failed(self.request);
-            return false;
+            self.grant_failed(request);
+            return None;
         }
-        self.highest_epoch = Some(c.scope_epoch);
-        self.expires = Tick(c.expires_at_us);
-        self.deadline = self.deadline.min(self.expires);
+        self.highest_epoch = Some(epoch);
+        self.expires = expires;
+        self.deadline = self.deadline.min(expires);
         self.requested = now;
-        self.state = State::AwaitingActivation(c.scope_epoch);
-        true
+        self.state = State::AwaitingActivation(epoch);
+        Some(grant)
     }
 
     /// Call only for the server's authenticated track activation ACK.
@@ -284,22 +270,38 @@ impl<E: Default> WhisperUplinkController<E> {
         self.state = State::Private(epoch);
         true
     }
-    pub fn scope_revoked(&mut self, epoch: ScopeEpoch) {
+    /// A server revocation consumes any matching local obligation, including
+    /// when it crosses a timeout or a new press in flight.
+    pub fn on_scope_revoked(&mut self, epoch: ScopeEpoch) {
         self.highest_epoch = self.highest_epoch.max(Some(epoch));
-        if self.state == State::Private(epoch) || self.state == State::AwaitingActivation(epoch) {
-            self.grant_failed(self.request);
+        if self.pending_revocation == Some(epoch) {
+            self.pending_revocation = None;
         }
-    }
-    pub fn grant_failed(&mut self, request: WhisperRequestId) {
-        if request == self.request
-            && matches!(
-                self.state,
-                State::AwaitingGrant | State::AwaitingActivation(_) | State::Private(_)
-            )
-        {
+        if self.state == State::Private(epoch) || self.state == State::AwaitingActivation(epoch) {
             self.state = State::LocalOnly;
             self.purge_wire();
         }
+    }
+    pub fn scope_revoked(&mut self, epoch: ScopeEpoch) {
+        self.on_scope_revoked(epoch);
+    }
+    pub fn grant_failed(&mut self, request: WhisperRequestId) {
+        if request != self.request {
+            return;
+        }
+        // An activation ACK can be lost after the server has installed the
+        // scope. Only release can start another turn, and drains this slot.
+        match self.state {
+            State::AwaitingActivation(e) | State::Private(e) => self.pending_revocation = Some(e),
+            State::AwaitingGrant => {}
+            _ => return,
+        }
+        self.state = State::LocalOnly;
+        self.purge_wire();
+    }
+    #[must_use = "signal RevokeWhisperScope for the returned epoch"]
+    pub fn take_pending_revocation(&mut self) -> Option<ScopeEpoch> {
+        self.pending_revocation.take()
     }
     pub fn poll(&mut self, now: Tick) {
         if now >= self.deadline {
@@ -316,7 +318,7 @@ impl<E: Default> WhisperUplinkController<E> {
     pub fn end_whisper(&mut self) -> Option<ScopeEpoch> {
         let epoch = match self.state {
             State::Private(e) | State::AwaitingActivation(e) => Some(e),
-            State::LocalOnly | State::AwaitingGrant => None,
+            State::LocalOnly | State::AwaitingGrant => self.take_pending_revocation(),
             _ => return None,
         };
         self.state = State::Tail;
@@ -329,7 +331,6 @@ impl<E: Default> WhisperUplinkController<E> {
             .expect("validated PT");
         self.local.clear();
         self.local_dsp.reset();
-        self.targets.clear();
         epoch
     }
     /// Mono normalized hardware samples. Split straddling callbacks exactly
@@ -637,7 +638,6 @@ pub fn encode_wav_16k_mono(samples: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fluxrtc_proto::{RoomEpoch, WhisperGrantClaims, WhisperGrantSigner};
     fn binding() -> Binding {
         Binding {
             room_id: "room".into(),
@@ -650,50 +650,28 @@ mod tests {
     fn targets() -> Vec<String> {
         vec!["agent".into()]
     }
-    fn grant(epoch: u64, target: &str, mid: &str) -> VerifiedWhisperGrant {
-        let signer = WhisperGrantSigner::new(b"unit test only");
-        let signed = signer
-            .issue(&WhisperGrantClaims {
-                room_id: "room".into(),
-                room_epoch: RoomEpoch(1),
-                owner_peer_id: "alice".into(),
-                dedicated_mid: mid.into(),
-                scope_epoch: ScopeEpoch(epoch),
-                target_agent_ids: vec![target.into()],
-                issued_at_us: 100,
-                expires_at_us: 10_000_000,
-            })
-            .unwrap();
-        signer
-            .verify(&signed, "room", RoomEpoch(1), "alice", mid, Tick(100))
-            .unwrap()
+    fn opaque_grant() -> SignedWhisperGrant {
+        SignedWhisperGrant {
+            payload_b64: "b3BhcXVl".into(),
+            mac_b64: "bWFj".into(),
+        }
     }
     fn issue<E: Default>(
         c: &mut WhisperUplinkController<E>,
         request: WhisperRequestId,
-        g: &VerifiedWhisperGrant,
+        epoch: ScopeEpoch,
         now: Tick,
     ) -> bool {
-        let signer = WhisperGrantSigner::new(b"test");
-        let signed = signer.issue(g.claims()).unwrap();
-        c.on_whisper_grant_issued(request, &signed, g.claims().scope_epoch, now, |s| {
-            signer.verify(
-                s,
-                "room",
-                RoomEpoch(1),
-                "alice",
-                &g.claims().dedicated_mid,
-                now,
-            )
-        })
+        c.on_whisper_grant_issued(request, "private", epoch, 10_000_000, opaque_grant(), now)
+            .is_some()
     }
     fn activate<E: Default>(
         c: &mut WhisperUplinkController<E>,
-        g: &VerifiedWhisperGrant,
+        epoch: ScopeEpoch,
         now: Tick,
     ) -> bool {
         let id = c.request;
-        issue(c, id, g, now) && c.on_whisper_track_activated(id, g.claims().scope_epoch, now)
+        issue(c, id, epoch, now) && c.on_whisper_track_activated(id, epoch, now)
     }
     fn encode(c: &mut WhisperUplinkController<u8>, seq: u16) -> bool {
         c.encode_next(
@@ -716,7 +694,7 @@ mod tests {
         let id = c.begin_whisper(targets(), Tick::ZERO).unwrap();
         assert!(c.local.capacity() >= LOCAL_SAMPLES);
         assert!(!c.on_whisper_track_activated(id, ScopeEpoch(3), Tick(1)));
-        assert!(issue(&mut c, id, &grant(3, "agent", "private"), Tick(120)));
+        assert!(issue(&mut c, id, ScopeEpoch(3), Tick(120)));
         assert_eq!(c.state(), State::AwaitingActivation(ScopeEpoch(3)));
         c.capture(Tick(150), &[0.3; FRAME]);
         assert!(!encode(&mut c, 1));
@@ -729,6 +707,65 @@ mod tests {
         assert!(c.lane.pcm.is_empty());
     }
     #[test]
+    fn lost_ack_revocation_is_immediate_and_one_shot() {
+        let mut c = WhisperUplinkController::new(binding(), 48000, true);
+        let id = c.begin_whisper(targets(), Tick::ZERO).unwrap();
+        let e = ScopeEpoch(9);
+        assert!(issue(&mut c, id, e, Tick(100)));
+        c.poll(Tick(ACK_TIMEOUT_US - 1));
+        assert_eq!(c.take_pending_revocation(), None);
+        c.poll(Tick(ACK_TIMEOUT_US));
+        assert_eq!(c.state(), State::LocalOnly);
+        assert_eq!(c.take_pending_revocation(), Some(e));
+        assert!(!c.on_whisper_track_activated(id, e, Tick(ACK_TIMEOUT_US + 1)));
+        assert_eq!(c.take_pending_revocation(), None);
+        assert_eq!(c.end_whisper(), None);
+    }
+    #[test]
+    fn release_drains_late_ack_revocation_and_old_revoke_spares_new_turn() {
+        let mut c = WhisperUplinkController::new(binding(), 48000, true);
+        let old = c.begin_whisper(targets(), Tick::ZERO).unwrap();
+        let e = ScopeEpoch(9);
+        assert!(issue(&mut c, old, e, Tick(100)));
+        let now = Tick(ACK_TIMEOUT_US + 1);
+        assert!(!c.on_whisper_track_activated(old, e, now));
+        assert_eq!(c.end_whisper(), Some(e));
+        let new = c.begin_whisper(targets(), now).unwrap();
+        let next = ScopeEpoch(10);
+        assert!(activate(&mut c, next, now));
+        c.on_scope_revoked(e);
+        c.grant_failed(old);
+        assert!(!c.on_whisper_track_activated(old, e, now));
+        assert_eq!(c.take_pending_revocation(), None);
+        assert_eq!(c.state(), State::Private(next));
+        assert_ne!(old, new);
+        assert_eq!(c.end_whisper(), Some(next));
+    }
+    #[test]
+    fn local_abort_queues_only_until_matching_server_revoke() {
+        let mut c = WhisperUplinkController::new(binding(), 48000, true);
+        let id = c.begin_whisper(targets(), Tick::ZERO).unwrap();
+        let e = ScopeEpoch(9);
+        assert!(issue(&mut c, id, e, Tick(100)));
+        c.grant_failed(id);
+        c.on_scope_revoked(ScopeEpoch(8));
+        assert_eq!(c.pending_revocation, Some(e));
+        c.on_scope_revoked(e);
+        assert_eq!(c.take_pending_revocation(), None);
+        assert_eq!(c.end_whisper(), None);
+    }
+    #[test]
+    fn activation_at_exact_expiry_is_late_even_before_ack_timeout() {
+        let mut c = WhisperUplinkController::new(binding(), 48000, true);
+        let id = c.begin_whisper(targets(), Tick::ZERO).unwrap();
+        let e = ScopeEpoch(9);
+        assert!(c
+            .on_whisper_grant_issued(id, "private", e, 200, opaque_grant(), Tick(100))
+            .is_some());
+        assert!(!c.on_whisper_track_activated(id, e, Tick(200)));
+        assert_eq!(c.end_whisper(), Some(e));
+    }
+    #[test]
     fn identical_repress_never_accepts_stale_issued_or_activated() {
         let mut c = WhisperUplinkController::new(binding(), 48000, true);
         let old = c.begin_whisper(targets(), Tick(5)).unwrap();
@@ -736,14 +773,9 @@ mod tests {
         let new = c.begin_whisper(targets(), Tick(6)).unwrap();
         assert!(new.0 > old.0);
         // Both grants were issued after BOTH presses.
-        assert!(!issue(
-            &mut c,
-            old,
-            &grant(7, "agent", "private"),
-            Tick(100)
-        ));
+        assert!(!issue(&mut c, old, ScopeEpoch(7), Tick(100)));
         assert_eq!(c.state(), State::AwaitingGrant);
-        assert!(issue(&mut c, new, &grant(8, "agent", "private"), Tick(110)));
+        assert!(issue(&mut c, new, ScopeEpoch(8), Tick(110)));
         c.grant_failed(old);
         assert!(!c.on_whisper_track_activated(old, ScopeEpoch(8), Tick(115)));
         assert!(!c.on_whisper_track_activated(new, ScopeEpoch(7), Tick(120)));
@@ -755,7 +787,7 @@ mod tests {
     fn revoke_before_ack_invalidates_pending_epoch() {
         let mut c = WhisperUplinkController::new(binding(), 48000, true);
         let id = c.begin_whisper(targets(), Tick::ZERO).unwrap();
-        assert!(issue(&mut c, id, &grant(8, "agent", "private"), Tick(100)));
+        assert!(issue(&mut c, id, ScopeEpoch(8), Tick(100)));
         c.scope_revoked(ScopeEpoch(8));
         assert!(!c.on_whisper_track_activated(id, ScopeEpoch(8), Tick(110)));
         assert_eq!(c.state(), State::LocalOnly);
@@ -795,7 +827,7 @@ mod tests {
         c.set_red_pt("audio", Some(112)).unwrap();
         c.observe_feedback(10, 0, 100);
         c.begin_whisper(targets(), Tick::ZERO).unwrap();
-        assert!(activate(&mut c, &grant(1, "agent", "private"), Tick(110)));
+        assert!(activate(&mut c, ScopeEpoch(1), Tick(110)));
         c.capture(Tick(120), &[0.; FRAME * 2]);
         assert!(encode(&mut c, 0) && encode(&mut c, 1));
         for _ in 0..2 {
@@ -833,7 +865,7 @@ mod tests {
         assert_eq!(local.len(), 320);
         assert!(local[0] > 0);
         assert_eq!(local[319], 0);
-        assert!(activate(&mut c, &grant(1, "agent", "private"), Tick(200)));
+        assert!(activate(&mut c, ScopeEpoch(1), Tick(200)));
         assert!(!encode(&mut c, 3));
         c.capture(Tick(200), &[0.; FRAME]);
         assert!(encode(&mut c, 3));
@@ -855,7 +887,7 @@ mod tests {
         c.set_red_pt("private", Some(112)).unwrap();
         c.observe_feedback(10, 0, 100);
         c.begin_whisper(targets(), Tick::ZERO);
-        assert!(activate(&mut c, &grant(1, "agent", "private"), Tick(100)));
+        assert!(activate(&mut c, ScopeEpoch(1), Tick(100)));
         c.capture(Tick(110), &[0.8; FRAME * 4]);
         for i in 1..=3 {
             assert!(encode(&mut c, i))
@@ -881,33 +913,36 @@ mod tests {
         }));
     }
     #[test]
-    fn signed_ack_must_match_epoch_and_precede_revocation() {
-        let signer = WhisperGrantSigner::new(b"test");
-        let signed = signer.issue(grant(8, "agent", "private").claims()).unwrap();
-        let verify = |s: &SignedWhisperGrant| {
-            signer.verify(s, "room", RoomEpoch(1), "alice", "private", Tick(110))
-        };
+    fn authenticated_receipt_echoes_opaque_grant_and_waits_for_ack() {
         let mut c = WhisperUplinkController::new(binding(), 48000, true);
-        c.begin_whisper(targets(), Tick(10));
-        assert!(!c.on_whisper_grant_issued(c.request, &signed, ScopeEpoch(7), Tick(110), verify));
+        let id = c.begin_whisper(targets(), Tick(10)).unwrap();
+        let e = ScopeEpoch(8);
+        assert_eq!(
+            c.on_whisper_grant_issued(id, "private", e, 200, opaque_grant(), Tick(110)),
+            Some(opaque_grant())
+        );
+        assert_eq!(c.state(), State::AwaitingActivation(e));
+        c.capture(Tick(115), &[0.1; FRAME]);
+        assert!(c.lane.pcm.is_empty());
+        assert!(c.on_whisper_track_activated(id, e, Tick(120)));
+        c.capture(Tick(130), &[0.1; FRAME]);
+        assert_eq!(c.lane.pcm.len(), FRAME);
+        assert_eq!(c.end_whisper(), Some(e));
+    }
+    #[test]
+    fn revoked_before_issuance_rejects_receipt() {
+        let mut c = WhisperUplinkController::new(binding(), 48000, true);
+        let id = c.begin_whisper(targets(), Tick(10)).unwrap();
+        c.on_scope_revoked(ScopeEpoch(8));
+        assert!(!issue(&mut c, id, ScopeEpoch(8), Tick(110)));
         assert_eq!(c.state(), State::LocalOnly);
-        let mut fresh = WhisperUplinkController::new(binding(), 48000, true);
-        fresh.begin_whisper(targets(), Tick(10));
-        fresh.scope_revoked(ScopeEpoch(8));
-        assert!(!fresh.on_whisper_grant_issued(
-            fresh.request,
-            &signed,
-            ScopeEpoch(8),
-            Tick(110),
-            verify
-        ));
-        assert_eq!(fresh.state(), State::LocalOnly);
+        assert_eq!(c.end_whisper(), None);
     }
     #[test]
     fn revoke_is_epoch_specific() {
         let mut c = WhisperUplinkController::new(binding(), 48000, true);
         c.begin_whisper(targets(), Tick(10));
-        assert!(activate(&mut c, &grant(8, "agent", "private"), Tick(100)));
+        assert!(activate(&mut c, ScopeEpoch(8), Tick(100)));
         c.scope_revoked(ScopeEpoch(7));
         assert_eq!(c.state(), State::Private(ScopeEpoch(8)));
         c.capture(Tick(101), &[0.2; FRAME]);
@@ -916,11 +951,13 @@ mod tests {
         assert_eq!(c.state(), State::LocalOnly);
     }
     #[test]
-    fn mismatched_grants_stay_local() {
-        for g in [grant(1, "wrong", "private"), grant(1, "agent", "audio")] {
+    fn wrong_mid_or_expired_receipt_stays_local() {
+        for (mid, expiry) in [("audio", 200), ("private", 100), ("private", 99)] {
             let mut c = WhisperUplinkController::new(binding(), 48000, true);
-            c.begin_whisper(targets(), Tick::ZERO);
-            assert!(!activate(&mut c, &g, Tick(100)));
+            let id = c.begin_whisper(targets(), Tick::ZERO).unwrap();
+            assert!(c
+                .on_whisper_grant_issued(id, mid, ScopeEpoch(1), expiry, opaque_grant(), Tick(100))
+                .is_none());
             assert_eq!(c.state(), State::LocalOnly);
             c.capture(Tick(120), &[0.2; 960]);
             assert!(c.lane.pcm.is_empty());
@@ -932,11 +969,7 @@ mod tests {
         let mut c = WhisperUplinkController::new(binding(), 48000, true);
         c.begin_whisper(targets(), Tick::ZERO);
         c.poll(Tick::from_secs(3));
-        assert!(!activate(
-            &mut c,
-            &grant(1, "agent", "private"),
-            Tick(3_000_001)
-        ));
+        assert!(!activate(&mut c, ScopeEpoch(1), Tick(3_000_001)));
         assert_eq!(c.state(), State::LocalOnly);
         c.set_public_mic(true);
         c.capture(Tick::from_secs(120), &[1.; FRAME]);
@@ -946,7 +979,7 @@ mod tests {
     fn expiration_checked_again_at_egress() {
         let mut c = WhisperUplinkController::with_codec(binding(), 48000, true);
         c.begin_whisper(targets(), Tick::ZERO);
-        assert!(activate(&mut c, &grant(1, "agent", "private"), Tick(100)));
+        assert!(activate(&mut c, ScopeEpoch(1), Tick(100)));
         c.capture(Tick(110), &[1.; FRAME]);
         assert!(encode(&mut c, 1));
         assert!(!c.dispatch(Tick::from_secs(10), |_, _, _, _| panic!()));
@@ -956,11 +989,11 @@ mod tests {
     fn revoked_epoch_cannot_reactivate() {
         let mut c = WhisperUplinkController::new(binding(), 48000, true);
         c.begin_whisper(targets(), Tick::ZERO);
-        let g = grant(2, "agent", "private");
-        assert!(activate(&mut c, &g, Tick(100)));
+        let epoch = ScopeEpoch(2);
+        assert!(activate(&mut c, epoch, Tick(100)));
         assert_eq!(c.end_whisper(), Some(ScopeEpoch(2)));
         c.begin_whisper(targets(), Tick(100)).unwrap();
-        assert!(!activate(&mut c, &g, Tick(100)));
+        assert!(!activate(&mut c, epoch, Tick(100)));
     }
     #[test]
     fn tail_count_comes_only_from_hardware_samples() {
