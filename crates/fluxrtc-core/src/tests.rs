@@ -105,6 +105,7 @@ fn targeted(mid: &str, epoch: u64, target_agent_ids: Vec<String>) -> VerifiedWhi
     let signer = WhisperGrantSigner::new(b"fixture");
     let signed = signer
         .issue(&WhisperGrantClaims {
+            request_id: 0,
             room_id: "room".into(),
             room_epoch: RoomEpoch(1),
             owner_peer_id: "alice".into(),

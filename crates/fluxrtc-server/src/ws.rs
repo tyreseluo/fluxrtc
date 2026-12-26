@@ -59,14 +59,24 @@ impl<B: MediaBackend> Room<B> {
                 Ok(())
             }
             Client::RequestWhisperGrant {
+                request_id,
                 dedicated_mid,
                 target_agent_ids,
                 ttl_ms,
-            } => self.request(id, dedicated_mid, target_agent_ids, ttl_ms, signer, now),
+            } => self.request(
+                id,
+                request_id,
+                dedicated_mid,
+                target_agent_ids,
+                ttl_ms,
+                signer,
+                now,
+            ),
             Client::ActivateWhisperTrack {
+                request_id,
                 dedicated_mid,
                 grant,
-            } => self.activate(id, &dedicated_mid, &grant, signer, now),
+            } => self.activate(id, request_id, &dedicated_mid, &grant, signer, now),
             Client::RevokeWhisperScope { scope_epoch } => self.revoke_epoch(id, scope_epoch),
             Client::DecideActionProposal { decision } => self.decide(id, decision),
             Client::SdpOffer { .. }

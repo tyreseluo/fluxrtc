@@ -175,8 +175,24 @@ async fn issue(ws: &mut Socket) -> Value {
     request(ws, "private").await;
     recv(ws, "whisper_grant_issued").await
 }
+async fn send_activate(ws: &mut Socket, g: &Value) {
+    send(
+        ws,
+        json!({
+            "type": "activate_whisper_track",
+            "request_id": g["request_id"],
+            "dedicated_mid": g["dedicated_mid"],
+            "grant": g["grant"]
+        }),
+    )
+    .await;
+}
 async fn activate(ws: &mut Socket, g: &Value) {
-    send(ws,json!({"type":"activate_whisper_track","dedicated_mid":g["dedicated_mid"],"grant":g["grant"]})).await;
+    send_activate(ws, g).await;
+    let ack = recv(ws, "whisper_track_activated").await;
+    assert_eq!(ack["request_id"], g["request_id"]);
+    assert_eq!(ack["dedicated_mid"], g["dedicated_mid"]);
+    assert_eq!(ack["scope_epoch"], g["scope_epoch"]);
 }
 fn decision(p: &ActionProposal) -> Value {
     json!({"type":"decide_action_proposal","decision":{"room_id":p.room_id,"proposal_id":p.proposal_id,
@@ -467,15 +483,15 @@ async fn whisper_grant_is_private_and_owner_mid_bound() {
     let g = issue(&mut a).await;
     assert!(g["expires_at_us"].as_u64().unwrap() <= app.server.now_us() + 60_000_000);
     barrier(&mut b).await;
-    activate(&mut b, &g).await;
+    send_activate(&mut b, &g).await;
     assert_eq!(recv(&mut b, "error").await["code"], "invalid_grant");
     let mut bad = g.clone();
     bad["dedicated_mid"] = json!("different");
-    activate(&mut a, &bad).await;
+    send_activate(&mut a, &bad).await;
     assert_eq!(recv(&mut a, "error").await["code"], "invalid_grant");
     bad = g.clone();
     bad["grant"]["mac_b64"] = json!("bad");
-    activate(&mut a, &bad).await;
+    send_activate(&mut a, &bad).await;
     assert_eq!(recv(&mut a, "error").await["code"], "invalid_grant");
     activate(&mut a, &g).await;
     barrier(&mut a).await;
@@ -498,7 +514,7 @@ async fn revoked_grant_cannot_reactivate_and_epochs_increase() {
     )
     .await;
     recv(&mut a, "whisper_scope_revoked").await;
-    activate(&mut a, &g).await;
+    send_activate(&mut a, &g).await;
     assert_eq!(recv(&mut a, "error").await["code"], "scope_revoked");
     let next = issue(&mut a).await;
     assert!(next["scope_epoch"].as_u64().unwrap() > g["scope_epoch"].as_u64().unwrap());
@@ -541,7 +557,7 @@ async fn grant_expires_without_client_traffic() {
     send(&mut a,json!({"type":"request_whisper_grant","dedicated_mid":"private","target_agent_ids":["bot"],"ttl_ms":20})).await;
     let g = recv(&mut a, "whisper_grant_issued").await;
     recv(&mut a, "whisper_scope_revoked").await;
-    activate(&mut a, &g).await;
+    send_activate(&mut a, &g).await;
     assert_eq!(recv(&mut a, "error").await["code"], "invalid_grant");
 }
 
@@ -810,7 +826,7 @@ async fn rotating_generation_invalidates_unactivated_grants_and_active_routes() 
     let stale = issue(&mut a).await;
     room.register_companion_lease(&id, "bot", 2, end).unwrap();
     recv(&mut a, "whisper_scope_revoked").await;
-    activate(&mut a, &stale).await;
+    send_activate(&mut a, &stale).await;
     assert_eq!(recv(&mut a, "error").await["code"], "scope_revoked");
     let g = issue(&mut a).await;
     activate(&mut a, &g).await;

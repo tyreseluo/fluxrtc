@@ -4,6 +4,7 @@ use crate::*;
 fn whisper_grant_roundtrip_and_tamper_rejection() {
     let signer = WhisperGrantSigner::new(b"fluxrtc-test-secret-key-32-bytes!");
     let claims = WhisperGrantClaims {
+        request_id: 1,
         room_id: "891142937".into(),
         room_epoch: RoomEpoch(7),
         owner_peer_id: "peer-alice".into(),

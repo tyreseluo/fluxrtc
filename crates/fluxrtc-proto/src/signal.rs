@@ -173,11 +173,15 @@ pub enum FluxClientMsg {
         companions: Vec<CompanionBadge>,
     },
     RequestWhisperGrant {
+        #[serde(default)]
+        request_id: u64,
         dedicated_mid: String,
         target_agent_ids: Vec<String>,
         ttl_ms: u32,
     },
     ActivateWhisperTrack {
+        #[serde(default)]
+        request_id: u64,
         dedicated_mid: String,
         grant: SignedWhisperGrant,
     },
@@ -223,10 +227,18 @@ pub enum FluxServerMsg {
         companions: Vec<CompanionBadge>,
     },
     WhisperGrantIssued {
+        #[serde(default)]
+        request_id: u64,
         dedicated_mid: String,
         scope_epoch: ScopeEpoch,
         expires_at_us: u64,
         grant: SignedWhisperGrant,
+    },
+    WhisperTrackActivated {
+        #[serde(default)]
+        request_id: u64,
+        dedicated_mid: String,
+        scope_epoch: ScopeEpoch,
     },
     WhisperScopeRevoked {
         scope_epoch: ScopeEpoch,

@@ -121,6 +121,7 @@ impl<B: MediaBackend> Room<B> {
     pub fn request(
         &mut self,
         id: &str,
+        request_id: u64,
         mid: String,
         targets: Vec<String>,
         ttl: u32,
@@ -151,6 +152,7 @@ impl<B: MediaBackend> Room<B> {
         self.next_scope = self.next_scope.checked_add(1).ok_or(Error::Busy)?;
         let scope_epoch = ScopeEpoch(self.next_scope);
         let claims = WhisperGrantClaims {
+            request_id,
             room_id: self.id.clone(),
             room_epoch: self.epoch,
             owner_peer_id: id.into(),
@@ -172,6 +174,7 @@ impl<B: MediaBackend> Room<B> {
             active: false,
         });
         peer.send(Event::WhisperGrantIssued {
+            request_id,
             dedicated_mid: mid,
             scope_epoch,
             expires_at_us,
@@ -184,6 +187,7 @@ impl<B: MediaBackend> Room<B> {
     pub fn activate(
         &mut self,
         id: &str,
+        request_id: u64,
         mid: &str,
         grant: &SignedWhisperGrant,
         signer: &WhisperGrantSigner,
@@ -192,6 +196,10 @@ impl<B: MediaBackend> Room<B> {
         let verified = signer
             .verify(grant, &self.id, self.epoch, id, mid, Tick(now))
             .map_err(|_| Error::Forbidden("invalid_grant"))?;
+        if verified.claims().request_id != request_id {
+            return Err(Error::Forbidden("invalid_grant"));
+        }
+        let scope_epoch = verified.claims().scope_epoch;
         let peer = self
             .peers
             .get_mut(id)
@@ -205,6 +213,11 @@ impl<B: MediaBackend> Room<B> {
             self.backend.activate(verified)?;
             peer.scope.as_mut().expect("checked scope").active = true;
         }
+        peer.send(Event::WhisperTrackActivated {
+            request_id,
+            dedicated_mid: mid.into(),
+            scope_epoch,
+        })?;
         Ok(())
     }
     pub fn revoke_epoch(&mut self, id: &str, epoch: ScopeEpoch) -> Result<()> {

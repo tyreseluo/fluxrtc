@@ -173,6 +173,8 @@ impl VoiceScope {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WhisperGrantClaims {
+    #[serde(default)]
+    pub request_id: u64,
     pub room_id: String,
     pub room_epoch: RoomEpoch,
     pub owner_peer_id: String,
