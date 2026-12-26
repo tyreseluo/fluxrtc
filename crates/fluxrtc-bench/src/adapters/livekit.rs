@@ -6,7 +6,7 @@ use std::{
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
-fn token(identity: &str) -> String {
+pub(crate) fn token(identity: &str) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -33,14 +33,27 @@ fn token(identity: &str) -> String {
     mac.update(data.as_bytes());
     format!("{data}.{}", B64.encode(mac.finalize().into_bytes()))
 }
-pub fn run(workers: usize, smoke: bool) -> (serde_json::Value, Vec<u64>) {
+pub fn run(workers: usize, pulses: usize, fanout: Option<usize>) -> (serde_json::Value, Vec<u64>) {
+    let script = if fanout.is_some() {
+        "lk_fanout.py"
+    } else {
+        "lk_echo.py"
+    };
+    let tokens: Vec<_> = (0..=fanout.unwrap_or(0))
+        .map(|i| token(&format!("participant-{i}")))
+        .collect();
+    let launch = "import sys,runpy; sys.path.insert(0,sys.argv[1]); runpy.run_path(sys.argv[1]+'/'+sys.argv[2],run_name='__main__')";
     let output = Command::new("/tmp/fluxrtc-bench-cache/py/bin/python")
-        .arg("-I")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/adapters/lk_echo.py"
-        ))
-        .env("FLUX_PULSES", if smoke { "5" } else { "231" })
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            launch,
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/adapters"),
+            script,
+        ])
+        .env("FLUX_TOKENS", json!(tokens).to_string())
+        .env("FLUX_PULSES", pulses.to_string())
         .env("GOMAXPROCS", workers.to_string())
         .env("FLUX_WORKER", std::env::current_exe().unwrap())
         .env("PUB_TOKEN", token("publisher"))

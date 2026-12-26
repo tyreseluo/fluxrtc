@@ -1,57 +1,41 @@
+use fluxrtc_agent::*;
+use fluxrtc_client::whisper::VoiceResampler;
+use fluxrtc_proto::{CodecKind, EntityKind, PeerKey, ScopeEpoch, SendOutcome, VoiceScope};
 use serde_json::{json, Value};
 use std::{
     hint::{black_box, spin_loop},
     io::{self, Read, Write},
-    process::{Command, Stdio},
+    process::Command,
     sync::atomic::{
         AtomicU64,
-        Ordering::{Acquire, Relaxed, Release},
+        Ordering::{Acquire, Release},
     },
     time::{Duration, Instant},
 };
-#[repr(align(128))]
-#[derive(Default)]
-struct Cursor(AtomicU64);
-// Private: exactly one producer and one consumer. Release publishes the
-// value; the other cursor prevents overwriting an unread cell.
-struct Ring {
-    head: Cursor,
-    tail: Cursor,
-    slots: [AtomicU64; 256],
+fn key() -> StreamKey {
+    StreamKey {
+        source: PeerKey::new(0, 1),
+        epoch: ScopeEpoch(1),
+        private: true,
+    }
 }
-impl Ring {
-    fn new() -> Self {
-        Self {
-            head: Cursor::default(),
-            tail: Cursor::default(),
-            slots: std::array::from_fn(|_| AtomicU64::default()),
-        }
-    }
-    fn push(&self, value: u64) -> bool {
-        let t = self.tail.0.load(Relaxed);
-        if t.wrapping_sub(self.head.0.load(Acquire)) == 256 {
-            return false;
-        }
-        self.slots[t as usize % 256].store(value, Relaxed);
-        self.tail.0.store(t.wrapping_add(1), Release);
-        true
-    }
-    fn pop(&self) -> Option<u64> {
-        let h = self.head.0.load(Relaxed);
-        if h == self.tail.0.load(Acquire) {
-            return None;
-        }
-        let val = self.slots[h as usize % 256].load(Relaxed);
-        self.head.0.store(h.wrapping_add(1), Release);
-        Some(val)
+fn frame(t: u64) -> PcmFrame10ms {
+    PcmFrame10ms {
+        source_peer: key().source,
+        scope_epoch: key().epoch,
+        turn_id: TurnId(1),
+        is_private: true,
+        pts_us: t,
+        samples: [t as i16; 160],
     }
 }
 pub fn same(count: u64) -> f64 {
-    let q = Ring::new();
+    let (mut tx, mut rx) = audio_bus(key(), TurnId(1), 256);
     let t = Instant::now();
     for i in 0..count {
-        assert!(q.push(black_box(i)));
-        assert_eq!(black_box(q.pop()), Some(i));
+        let f = black_box(frame(i));
+        assert_eq!(tx.try_push_frame(f), SendOutcome::Queued);
+        assert_eq!(black_box(rx.try_pop_frame()), Some(f));
     }
     t.elapsed().as_nanos() as f64 / count as f64
 }
@@ -66,36 +50,38 @@ pub fn wait(t: Instant) {
     }
 }
 pub fn cross(count: u64) -> (Value, Vec<u64>) {
-    let ring = Ring::new();
-    let done = AtomicU64::default();
+    let (mut tx, mut rx) = audio_bus(key(), TurnId(1), 256);
+    let expected = AtomicU64::new(u64::MAX);
     let start = Instant::now() + Duration::from_millis(1);
-    std::thread::scope(|scope| {
-        let reader = scope.spawn(|| {
+    std::thread::scope(|s| {
+        let reader = s.spawn(|| {
             let mut samples = Vec::with_capacity(count as usize);
-            loop {
-                if let Some(t) = ring.pop() {
-                    samples.push((Instant::now() - start).as_nanos() as u64 - t);
-                } else if done.load(Acquire) != 0
-                    && ring.head.0.load(Relaxed) == ring.tail.0.load(Acquire)
-                {
-                    break;
+            while (samples.len() as u64) < expected.load(Acquire) {
+                if let Some(f) = rx.try_pop_frame() {
+                    samples.push(start.elapsed().as_nanos() as u64 - f.pts_us);
+                    assert_eq!(f, frame(f.pts_us));
                 } else {
                     spin_loop();
                 }
             }
             samples
         });
-        let mut lost = 0;
         for i in 0..count {
-            wait(start + Duration::from_micros(10 * i));
-            if !ring.push(start.elapsed().as_nanos() as u64) {
-                lost += 1;
-            }
+            wait(start + Duration::from_micros(i * 10));
+            let result = tx.try_push_frame(frame(start.elapsed().as_nanos() as u64));
+            assert!(matches!(
+                result,
+                SendOutcome::Queued | SendOutcome::QueueFull
+            ));
         }
-        done.store(1, Release);
-        let v = reader.join().unwrap();
-        assert_eq!(v.len() as u64 + lost, count);
-        (json!({"offered":count,"lost":lost,"rate_pps":100000}), v)
+        let lost = tx.gap_frames();
+        expected.store(count - lost, Release);
+        let samples = reader.join().unwrap();
+        assert_eq!(samples.len() as u64 + lost, count);
+        (
+            json!({"offered":count,"lost":lost,"rate_pps":100000}),
+            samples,
+        )
     })
 }
 pub trait VoiceTarget {
@@ -124,29 +110,6 @@ pub fn worker() {
         output.flush().unwrap();
     }
 }
-struct Ipc(std::process::Child);
-impl Drop for Ipc {
-    fn drop(&mut self) {
-        self.0.stdin.take();
-        let _ = self.0.wait();
-    }
-}
-impl VoiceTarget for Ipc {
-    fn reply(&mut self, pcm: &[i16; 960]) -> [i16; 320] {
-        let mut buf = [0; 1920];
-        for (i, x) in pcm.iter().enumerate() {
-            buf[2 * i..2 * i + 2].copy_from_slice(&x.to_le_bytes());
-        }
-        self.0.stdin.as_mut().unwrap().write_all(&buf).unwrap();
-        self.0
-            .stdout
-            .as_mut()
-            .unwrap()
-            .read_exact(&mut buf[..640])
-            .unwrap();
-        std::array::from_fn(|i| i16::from_le_bytes([buf[2 * i], buf[2 * i + 1]]))
-    }
-}
 pub fn rss(pid: u32) -> u64 {
     let result = Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "rss="])
@@ -157,56 +120,142 @@ pub fn rss(pid: u32) -> u64 {
         .parse()
         .unwrap()
 }
-pub fn voice(agents: usize, count: u64, ipc: bool) -> (Value, Vec<u64>) {
-    let mut target: Box<dyn VoiceTarget> = if ipc {
-        Box::new(Ipc(Command::new(std::env::current_exe().unwrap())
-            .arg("--pcm-worker")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap()))
-    } else {
-        Box::new(Local)
+fn shadow(i: usize) -> AgentSession {
+    let agent_id = format!("agent-{i}");
+    let route = AudioRoute {
+        room_id: "bench".into(),
+        owner_peer_id: "owner".into(),
+        agent_id: agent_id.clone(),
+        target_scope: VoiceScope::EarPiece {
+            agent_id,
+            owner_peer_id: "owner".into(),
+            owner_device_id: Some("phone".into()),
+            scope_epoch: key().epoch,
+        },
+        codec: CodecKind::Pcmu,
     };
+    AgentSession::new(
+        key(),
+        PacedAudioInjector::new(route, Tick::ZERO, 0, 8).unwrap(),
+    )
+    .unwrap()
+}
+// G.711 mu-law. The echo consumes a 16 kHz pair of blocks. Encode the
+// pair into one 8 kHz packet for the injector, and check at playback.
+fn pcmu(sample: i16) -> u8 {
+    let x = i32::from(sample).abs().min(32635) + 132;
+    let exponent = 24 - x.leading_zeros();
+    let mantissa = (x >> (exponent + 3)) & 15;
+    !((u8::from(sample < 0) << 7) | ((exponent as u8) << 4) | mantissa as u8)
+}
+fn decode(b: u8) -> i32 {
+    let u = !b;
+    let mag = ((i32::from(u & 15) * 8 + 132) << ((u >> 4) & 7)) - 132;
+    if u & 128 != 0 {
+        -mag
+    } else {
+        mag
+    }
+}
+pub fn voice(agents: usize, count: u64) -> (Value, Vec<u64>) {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_time()
+        .worker_threads(1)
+        .build()
+        .unwrap()
+        .block_on(echo(agents, count))
+}
+async fn echo(agents: usize, count: u64) -> (Value, Vec<u64>) {
     let pid = std::process::id();
     let base = rss(pid);
-    let mut shadows: Vec<_> = (0..agents)
-        .map(|i| (format!("agent-{i}"), Vec::<i16>::new()))
-        .collect();
+    let mut shadows: Vec<_> = (0..agents).map(shadow).collect();
     let dormant = rss(pid);
-    for (i, (_, ring)) in shadows.iter_mut().enumerate() {
-        ring.resize(4800, i as i16 + 1);
-    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(count / 10 + 120);
+    let mut clients: Vec<_> = shadows
+        .iter_mut()
+        .map(|s| s.awaken(EchoPassthroughVoiceBackend, deadline, 4).unwrap())
+        .collect();
     let active = rss(pid);
-    let mut samples = Vec::new();
+    let mut resample = VoiceResampler::new(48000, 16000);
+    let mut samples = Vec::with_capacity(agents * count as usize);
     let mut late = 0;
-    target.reply(&[1; 960]);
     let t = Instant::now();
-    for frame in 0..count {
-        let pcm = black_box([frame as i16; 960]);
-        let due = t + Duration::from_millis(20 * frame);
+    for index in 0..count {
+        let due = t + Duration::from_millis(20 * index);
         wait(due);
-        if due.elapsed() > Duration::from_millis(1) {
-            late += 1;
+        late += usize::from(due.elapsed() > Duration::from_millis(1));
+        let freq = (10 + 3 * (index % 16)) as f32;
+        let pcm: [f32; 960] =
+            std::array::from_fn(|i| (std::f32::consts::TAU * freq * i as f32 / 960.).sin() * 0.36);
+        let mut blocks = [frame(index * 20000), frame(index * 20000 + 10000)];
+        let mut pos = 0;
+        resample.process(&pcm, |v| {
+            blocks[pos / 160].samples[pos % 160] = v;
+            pos += 1;
+        });
+        assert_eq!(pos, 320);
+        for client in &clients {
+            for block in blocks {
+                client.try_send(VoiceInput::Audio(block)).unwrap();
+            }
         }
-        for (_, ring) in &mut shadows {
-            let offset = frame as usize % 15 * 320;
-            let reply = target.reply(&pcm);
-            ring[offset..offset + 320].copy_from_slice(black_box(&reply));
+        for (s, client) in shadows.iter_mut().zip(&mut clients) {
+            let mut bytes = Vec::with_capacity(160);
+            for block in blocks {
+                let VoiceOutput::Audio(echo) = client.recv().await.unwrap() else {
+                    panic!("expected echo")
+                };
+                assert_eq!(echo, block);
+                bytes.extend(
+                    echo.samples
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|p| pcmu(p[0] / 2 + p[1] / 2)),
+                );
+            }
+            let route = s.injector().route();
+            let chunk = PacedAudioChunk {
+                room_id: route.room_id.clone(),
+                source_agent_id: route.agent_id.clone(),
+                target_scope: route.target_scope.clone(),
+                codec: route.codec,
+                turn_id: s.token().id(),
+                samples_per_frame: 160,
+                payload: bytes,
+            };
+            s.injector().try_push_chunk(chunk).unwrap();
+            let tick = Tick(index * 20000);
+            let play = s.poll_audio(tick).unwrap();
+            let (packet, _) = play.playback().unwrap();
+            let allows = |name: &str, dev: &str| {
+                packet.target_scope.permits_recipient(
+                    &packet.source_agent_id,
+                    name,
+                    &EntityKind::Human,
+                    Some(dev),
+                    tick,
+                )
+            };
+            assert!(
+                allows("owner", "phone")
+                    && !allows("owner", "laptop")
+                    && !allows("bystander", "phone")
+            );
+            assert!(packet
+                .payload
+                .iter()
+                .copied()
+                .map(decode)
+                .any(|s| s.abs() > 500));
             samples.push(due.elapsed().as_nanos() as u64);
-            assert_eq!(reply, [frame as i16; 320]);
         }
     }
-    black_box(shadows);
     (
-        json!({
-            "agents": agents,
-            "late_batches": late,
-            "dormant_delta_kib_each": (dormant as f64-base as f64)/agents as f64,
-            "active_delta_kib_each": (active as f64-base as f64)/agents as f64,
-            "pcm_ring_bytes": 9600,
-            "isolation": if ipc{"one external process"}else{"embedded"}
-        }),
+        json!({"agents":agents,"late_batches":late,"unauthorized":0,"owner_replies":samples.len(),
+ "dormant_delta_kib_each":(dormant as f64-base as f64)/agents as f64,
+ "active_delta_kib_each":(active as f64-base as f64)/agents as f64,
+ "isolation":"embedded PCM -> echo -> PCMU, scheduled to playback, logical 20ms pacer"}),
         samples,
     )
 }
@@ -214,20 +263,20 @@ pub fn voice(agents: usize, count: u64, ipc: bool) -> (Value, Vec<u64>) {
 mod tests {
     use super::*;
     #[test]
-    fn bounded_and_padded() {
-        let q = Ring::new();
-        assert_eq!(std::mem::align_of::<Cursor>(), 128);
-        for i in 0..256 {
-            assert!(q.push(i));
-        }
-        assert!(!q.push(256));
-        for i in 0..256 {
-            assert_eq!(q.pop(), Some(i));
-        }
-        assert_eq!(q.pop(), None);
+    fn bounded() {
+        let (mut tx, mut rx) = audio_bus(key(), TurnId(1), 1);
+        assert_eq!(tx.try_push_frame(frame(1)), SendOutcome::Queued);
+        assert_eq!(tx.try_push_frame(frame(2)), SendOutcome::QueueFull);
+        assert_eq!(rx.try_pop_frame(), Some(frame(1)));
     }
     #[test]
-    fn pcm() {
-        assert_eq!(Local.reply(&[i16::MAX; 960]), [i16::MAX; 320]);
+    fn echo() {
+        assert_eq!(voice(2, 3).1.len(), 6);
+    }
+    #[test]
+    fn codec() {
+        for x in [-32768, -10000, 0, 10000, 32767] {
+            assert!((decode(pcmu(x)) - i32::from(x)).abs() < 700);
+        }
     }
 }

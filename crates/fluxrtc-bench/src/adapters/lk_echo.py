@@ -144,4 +144,5 @@ rtc:
             server.wait()
 
 
-asyncio.run(asyncio.wait_for(run(), 110))
+if __name__ == "__main__":
+    asyncio.run(asyncio.wait_for(run(), int(os.environ["FLUX_PULSES"])*.26+60))

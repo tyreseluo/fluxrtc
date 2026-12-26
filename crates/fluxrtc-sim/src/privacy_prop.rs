@@ -92,7 +92,7 @@ impl ScopedRouteTarget for ScopeHarness {
                 spoof,
             } => {
                 let r = self.rooms.entry(room).or_default();
-                if !self.captured.insert(marker) || !r.active {
+                if !self.captured.insert(marker) || !r.active || self.now >= r.expires {
                     return vec![];
                 }
                 let scope_epoch = ScopeEpoch(r.epoch);
@@ -118,14 +118,14 @@ impl ScopedRouteTarget for ScopeHarness {
                 let r = self.rooms.entry(room).or_default();
                 if *origin != room
                     || !r.active
+                    || self.now >= r.expires
                     || r.epoch != snapshot.epoch
                     || r.generation != snapshot.generation
                 {
                     return vec![];
                 }
                 // EarPiece's recipient predicate deliberately does not attest the publisher.
-                if matches!(scope, VoiceScope::EarPiece { .. }) && (*spoof || self.now > r.expires)
-                {
+                if matches!(scope, VoiceScope::EarPiece { .. }) && *spoof {
                     return vec![];
                 }
                 let (_, _, scope, spoof) = self.packets.remove(&marker).unwrap();
@@ -234,7 +234,7 @@ pub fn verify<T: ScopedRouteTarget>(trace: &[Action]) -> Result<usize, (usize, D
             }
             Action::Deliver { room, marker } => {
                 if pending.get(&marker).is_some_and(|d| d.room == room)
-                    && grants.get(&room).is_some_and(|g| now <= g.0)
+                    && grants.get(&room).is_some_and(|g| now < g.0)
                 {
                     allowed = pending.remove(&marker);
                 }
@@ -334,10 +334,10 @@ mod tests {
                 spoof: false,
             };
             assert_eq!(
-                verify::<ScopeHarness>(&[grant, capture, Advance(10), deliver, capture, deliver]),
+                verify::<ScopeHarness>(&[grant, capture, Advance(9), deliver, capture, deliver]),
                 Ok(1)
             );
-            for invalidate in [Advance(11), Revoke(0), ReuseSlot(0)] {
+            for invalidate in [Advance(10), Advance(11), Revoke(0), ReuseSlot(0)] {
                 assert_eq!(
                     verify::<ScopeHarness>(&[grant, capture, invalidate, deliver, grant, deliver]),
                     Ok(0)

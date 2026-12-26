@@ -17,9 +17,9 @@ while (($#)); do
     --out) out=$2; shift ;;
     --suite) suite=$2; shift ;;
     --stacks) stacks=$2; shift ;;
-    --workers|--fanout|--seed|--repeat) args+=("$1" "$2"); shift ;;
+    --seconds|--workers|--fanout|--seed|--repeat) args+=("$1" "$2"); shift ;;
     --smoke) args+=("$1");;
-    --help|-h) echo 'bench.sh [--smoke|--profile-alloc|--render|--verify] [--out DIR] [--suite A,B,C,D] [--workers 1,6,18] [--fanout 1,8,32,128] [--stacks fluxrtc,naive,webrtc-rs,livekit] [--seed 42] [--repeat 5]'; exit ;;
+    --help|-h) echo 'bench.sh [--smoke|--profile-alloc|--render|--verify] [--out DIR] [--suite A,B,C,D] [--workers 1,6,18] [--fanout 1,8,32,128] [--stacks fluxrtc,naive,webrtc-rs,livekit] [--seed 42] [--repeat 5] [--seconds 60]'; exit ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -30,13 +30,23 @@ fi
 if [[ -e $out/runs.jsonl ]]; then echo "Choose a fresh --out directory, $out already contains runs" >&2; exit 1; fi
 mkdir -p "$out"
 echo "Artifacts: $out"
+# An incomplete run keeps its completed rows and exit status. Never render
+# or verify a partial matrix as a successful result.
+record_failure() {
+  local rc=$?
+  printf '{"exit_status":%d,"stage":"%s"}\n' "$rc" "$stage" >"$out/failure.json"
+  exit "$rc"
+}
+stage=build
+trap record_failure ERR
 cargo +1.98.0 build -p fluxrtc-bench --release --locked --bins
 args+=(--suite "$suite" --stacks "$stacks" --out "$out")
 if [[ $mode == run ]]; then
-  if [[ $stacks == *webrtc-rs* && $suite == *B* ]]; then
+  if [[ $stacks == *fluxrtc* && $suite == *C* ]]; then cargo +1.98.0 build --locked --release -p fluxrtc-server --bin fluxrtcd; fi
+  if [[ $stacks == *webrtc-rs* && $suite =~ [BC] ]]; then
     cargo +1.98.0 build --release --locked --manifest-path "$ref/Cargo.toml"
   fi
-  if [[ $stacks == *livekit* && $suite =~ [AC] ]]; then
+  if [[ $stacks == *livekit* && $suite =~ [ABC] ]]; then
     [[ $(uname -sm) == "Darwin arm64" ]] || { echo 'LiveKit bottle requires native macOS arm64. Pass --stacks fluxrtc,naive,webrtc-rs to omit.' >&2; exit 1; }
     lk=$cache/livekit-1.14.1
     sha=38a7ee14bf3c71628e4f214be87f72a41f96d3a7aec01e7857cab388c24c4399
@@ -54,10 +64,13 @@ if [[ $mode == run ]]; then
     "$cache/py/bin/python" -m pip --disable-pip-version-check install --quiet --only-binary=:all: \
        livekit==1.0.20 numpy==2.0.2 protobuf==6.33.6 aiofiles==25.1.0 types-protobuf==6.32.1.20251210
   fi
+  stage=measurement
   target/release/fluxrtc-bench "${args[@]}"
 else
   args=(--profile-alloc)
 fi
+stage=allocation
 target/release/alloc_probe >>"$out/runs.jsonl"
+stage=report
 python3 "$b/tables.py" record "$out" "${args[@]}"
 python3 "$b/tables.py" verify "$out"
