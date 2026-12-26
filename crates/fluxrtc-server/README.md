@@ -34,17 +34,16 @@ The authenticated subject must come from the application's identity provider.
   work and send asynchronous replies through `FluxRoomHandle::emit`.
   The default backend records bounded SDP/ICE history, tracks subscriptions
   and verified routes, and leaves WebRTC negotiation and RTP to the adapter.
-- Live mode uses one advertised interface. The transport binds UDP and
-  passive ICE-TCP on the same port set by `--udp-mux-port` (default 7882).
-  It overrides `--ice-tcp-port` with that actual port. Embedded STUN/TURN
-  uses `--stun-turn-port` (default 3478). Set either binding to zero for
-  ephemeral ports. Read the bound values from `server.config()` or `/healthz`.
+- Live mode listens on wildcard sockets. Repeat `--advertised-ip` for each
+  ICE address. Set `--udp-port` (default 7882), `--tcp-port` (default 7881)
+  and `--turn-port` (default 3478) independently. Use zero for ephemeral
+  ports. Read the assigned ports from `server.config()` or `/healthz`.
 - Each media shard owns one router. Send a client SDP offer with a receive
   transceiver per desired downstream track. Compatible public streams are
   subscribed automatically. A `SetSubscription` with a null layer disables
   that source and media kind. A new subscription attempts a complete cached
   video GOP. On a cache miss the publisher gets a layer demand with the
-  packet-loss recovery reason. The current Peer API has no outbound PLI method.
+  packet-loss recovery reason and an RTCP keyframe request on the source MID/RID.
 - For trusted room audio processing, use `set_room_agent_consent` on the
   live backend after validating source consent. Room agents receive public
   audio only. Companion sessions receive only authorized whisper traffic.

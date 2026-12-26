@@ -21,6 +21,9 @@ pub(crate) struct Scope {
 }
 
 impl Scope {
+    pub fn mid(&self) -> &str {
+        &self.claims.dedicated_mid
+    }
     pub fn deadline(&self) -> u64 {
         self.claims.expires_at_us
     }

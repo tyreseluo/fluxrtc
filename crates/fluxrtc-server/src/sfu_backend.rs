@@ -2,18 +2,18 @@
 //! that shard's task. Media never locks or calls the signaling room.
 mod agent;
 mod media;
+mod replay;
 mod sdp;
 mod video;
 use crate::{Error, FluxServer, MediaBackend, MediaEffect, Result, ServerConfig};
 pub use agent::TapStats;
 use fluxrtc_core::Router;
 use fluxrtc_proto::*;
-use fluxrtc_transport::{turn::TurnService, Mux, PeerEvent, Shard};
+use fluxrtc_transport::{turn::TurnService, Mux, MuxConfig, PeerEvent, Shard};
 use media::RoomMedia;
 use std::{
     collections::HashMap,
     io,
-    net::SocketAddr,
     sync::{
         atomic::{AtomicU32, Ordering},
         mpsc, Arc, Mutex,
@@ -73,15 +73,14 @@ impl Drop for Driver {
 
 impl FluxServer {
     /// Bind media first. The caller serves the returned router on config.listen.
-    /// This transport supports one advertised IP and a shared UDP/passive-TCP port.
+    /// Wildcard listeners advertise every configured concrete IP on both ICE ports.
     pub async fn bind_live(mut config: ServerConfig) -> io::Result<FluxServer<LiveSfuBackend>> {
-        let [ip] = config.advertised_ips.as_slice() else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Mux needs one advertised IP",
-            ));
+        let mux_config = MuxConfig {
+            advertised_ips: std::mem::take(&mut config.advertised_ips),
+            udp_port: config.udp_mux_port,
+            tcp_port: config.ice_tcp_port,
+            shards: config.workers.get(),
         };
-        let addr = SocketAddr::new(*ip, config.udp_mux_port);
         let count = config.workers.get();
         if count > 256 {
             return Err(io::Error::new(
@@ -105,7 +104,7 @@ impl FluxServer {
                 .enable_all()
                 .build()?;
             let mut engines = Vec::new();
-            let mux = Arc::new(runtime.block_on(Mux::bind_with(addr, count, |_| {
+            let mux = Arc::new(runtime.block_on(Mux::bind_config_with(mux_config, |_| {
                 let state = Arc::new(Mutex::new(Engine {
                     router: Router::new(),
                     rooms: HashMap::new(),
@@ -148,8 +147,9 @@ impl FluxServer {
             }))
         })
         .await??;
-        config.udp_mux_port = driver.mux.addr().port();
-        config.ice_tcp_port = config.udp_mux_port;
+        config.advertised_ips = driver.mux.advertised_ips().to_vec();
+        config.udp_mux_port = driver.mux.udp_port();
+        config.ice_tcp_port = driver.mux.tcp_port();
         config.stun_turn_port = driver.turn.port();
         let mut server = FluxServer::with_backend(config, move |id, epoch| LiveSfuBackend {
             driver: driver.clone(),

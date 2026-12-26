@@ -1,12 +1,18 @@
 use super::*;
-use fluxrtc_core::{ReplayBudget, ReplaySink};
+
+const MAX_PREFIX: usize = 16;
 
 #[derive(Default)]
 pub(super) struct VideoState {
     frame: Option<(u32, u32)>,
+    // Delay only the non-VCL prefix until we can classify the access unit.
+    prefix: Vec<(RtpHeaderMeta, Arc<[u8]>)>,
+    present: u8,
+    started: bool,
     sps: Vec<u8>,
     pps: Vec<u8>,
     pub config: u64,
+    pub rid: Option<fluxrtc_transport::str0m::media::Rid>,
 }
 impl VideoState {
     pub fn parse(
@@ -15,33 +21,68 @@ impl VideoState {
         h: RtpHeaderMeta,
         p: &[u8],
     ) -> Option<VideoFrameMeta> {
+        let id = (h.ssrc, h.rtp_timestamp);
+        if self.frame != Some(id) {
+            self.prefix.clear();
+            self.present = 0;
+            self.started = false;
+        }
+        self.frame = (!h.marker).then_some(id);
         let mut meta = VideoFrameMeta {
-            frame_start: self.frame != Some((h.ssrc, h.rtp_timestamp)),
+            frame_start: !self.started,
             frame_end: h.marker,
             ..Default::default()
         };
         match codec {
             CodecKind::H264 => {
-                let mut idr = false;
+                if p.len() > fluxrtc_core::MAX_PACKET_BYTES {
+                    return None;
+                }
+                let mut vcl = None;
                 match p.first()? & 31 {
                     24 => {
                         let mut rest = &p[1..];
                         while !rest.is_empty() {
                             let n = u16::from_be_bytes(rest.get(..2)?.try_into().ok()?) as usize;
                             let nal = rest.get(2..2 + n)?;
-                            idr |= self.nal(nal)?;
+                            if vcl.is_none() {
+                                vcl = self.nal(nal)?;
+                            }
                             rest = &rest[2 + n..];
                         }
                     }
                     28 => {
                         let fu = *p.get(1)?;
-                        meta.frame_start &= fu & 128 != 0;
-                        idr = fu & 31 == 5 && fu & 128 != 0;
+                        p.get(2)?;
+                        if fu & 128 == 0 && !self.started {
+                            return None;
+                        }
+                        vcl = Some(fu & 31 == 5 && fu & 128 != 0);
                     }
-                    _ => idr = self.nal(p)?,
+                    _ => vcl = self.nal(p)?,
                 }
-                meta.is_keyframe = idr;
-                meta.config_complete = !self.sps.is_empty() && !self.pps.is_empty();
+                if self
+                    .prefix
+                    .last()
+                    .is_some_and(|(prev, _)| prev.seq_no.checked_add(1) != Some(h.seq_no))
+                {
+                    self.prefix.clear();
+                    self.present = 0;
+                    self.config += 1;
+                    return None;
+                }
+                if vcl.is_none() && !self.started {
+                    if self.prefix.len() >= MAX_PREFIX || h.marker {
+                        self.prefix.clear();
+                        self.present = 0;
+                    } else {
+                        self.prefix.push((h, p.into()));
+                    }
+                    return None;
+                }
+                meta.is_keyframe = meta.frame_start && vcl == Some(true);
+                // Only configuration included in this AU can seed a replay.
+                meta.config_complete = self.present == 3;
             }
             CodecKind::Vp8 => {
                 let b = *p.first()?;
@@ -74,119 +115,49 @@ impl VideoState {
             }
             _ => return None,
         }
-        self.frame = (!h.marker).then_some((h.ssrc, h.rtp_timestamp));
+        self.started = true;
         Some(meta)
     }
-    fn nal(&mut self, p: &[u8]) -> Option<bool> {
+    pub fn dispatch(
+        &mut self,
+        h: RtpHeaderMeta,
+        payload: &Arc<[u8]>,
+        mut meta: VideoFrameMeta,
+        mut send: impl FnMut(RtpHeaderMeta, &Arc<[u8]>, VideoFrameMeta),
+    ) {
+        for (header, data) in self.prefix.drain(..) {
+            send(
+                header,
+                &data,
+                VideoFrameMeta {
+                    frame_end: false,
+                    ..meta
+                },
+            );
+            meta.frame_start = false;
+            meta.is_keyframe = false;
+        }
+        send(h, payload, meta);
+    }
+    fn nal(&mut self, p: &[u8]) -> Option<Option<bool>> {
         let cfg = match p.first()? & 31 {
-            7 => &mut self.sps,
-            8 => &mut self.pps,
-            5 => return Some(true),
-            _ => return Some(false),
+            7 => {
+                self.present |= 1;
+                &mut self.sps
+            }
+            8 => {
+                self.present |= 2;
+                &mut self.pps
+            }
+            1..=5 => return Some(Some(p[0] & 31 == 5)),
+            _ => return Some(None),
         };
         if cfg != p {
             cfg.clear();
             cfg.extend_from_slice(p);
             self.config += 1;
         }
-        Some(false)
-    }
-}
-
-struct Cached {
-    edge: ForwardEdge,
-    config: u64,
-    header: RtpHeaderMeta,
-    meta: Option<VideoFrameMeta>,
-    payload: Arc<[u8]>,
-    rewrite: PacketRewrite,
-    track: TrackKey,
-    publisher: PeerKey,
-    codec: CodecKind,
-    kind: MediaKind,
-}
-#[derive(Default)]
-struct Transaction {
-    staged: Vec<Cached>,
-    committed: bool,
-}
-impl ReplaySink for Transaction {
-    fn stage(
-        &mut self,
-        config: u64,
-        _: Tick,
-        edge: &ForwardEdge,
-        p: &IngressPacketRef<'_>,
-        rewrite: PacketRewrite,
-    ) -> SendOutcome {
-        self.staged.push(Cached {
-            edge: *edge,
-            config,
-            header: p.header,
-            meta: p.video_meta,
-            payload: p.payload.into(),
-            rewrite,
-            track: p.track,
-            publisher: p.publisher,
-            codec: p.codec,
-            kind: p.kind,
-        });
-        SendOutcome::Queued
-    }
-    fn commit(&mut self) -> SendOutcome {
-        self.committed = true;
-        SendOutcome::Queued
-    }
-    fn abort(&mut self) {
-        self.committed = false;
-        self.staged.clear();
-    }
-}
-
-pub(super) fn catch_up(
-    router: &mut Router,
-    shard: &mut Shard,
-    room: RoomKey,
-    link: DownlinkKey,
-    now: Tick,
-    effects: &mut Vec<RouterEffect>,
-) {
-    let mut tx = Transaction::default();
-    let budget = ReplayBudget::burst(96 * 1024, 96);
-    if router
-        .catch_up(link, now, budget, &mut tx, effects)
-        .is_err()
-        || !tx.committed
-    {
-        return;
-    }
-    for cached in tx.staged {
-        let layer = cached.edge.target_layer;
-        if !router.replay_valid(link, layer, cached.config, now) {
-            break;
-        }
-        let pkt = IngressPacketRef {
-            room,
-            publisher: cached.publisher,
-            track: cached.track,
-            kind: cached.kind,
-            codec: cached.codec,
-            layer: Some(layer),
-            scope: &VoiceScope::Public,
-            scope_epoch: ScopeEpoch(0),
-            header: cached.header,
-            video_meta: cached.meta,
-            payload: &cached.payload,
-            arrival: now,
-        };
-        if shard
-            .fanout(&cached.payload)
-            .try_send(&cached.edge, &pkt, cached.rewrite)
-            != SendOutcome::Queued
-        {
-            let _ = router.request_keyframe(cached.track, layer, now, effects);
-            break;
-        }
+        Some(None)
     }
 }
 
@@ -206,16 +177,34 @@ mod tests {
                 .unwrap()
                 .config_complete
         );
-        state.parse(CodecKind::H264, h, &[0x67, 1]).unwrap();
-        state.parse(CodecKind::H264, h, &[0x68, 1]).unwrap();
         h.rtp_timestamp += 3000;
-        let first = state.parse(CodecKind::H264, h, &[0x7c, 0x85, 1]).unwrap();
-        assert!(
-            first.is_keyframe && first.frame_start && first.config_complete && !first.frame_end
-        );
+        for nal in [[0x67, 1], [0x68, 1]] {
+            h.seq_no += 1;
+            assert!(state.parse(CodecKind::H264, h, &nal).is_none());
+        }
+        h.seq_no += 1;
+        let payload = Arc::from([0x7c, 0x85, 1]);
+        let first = state.parse(CodecKind::H264, h, &payload).unwrap();
+        let mut seen = vec![];
+        state.dispatch(h, &payload, first, |header, _, meta| {
+            seen.push((header.seq_no, meta))
+        });
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].0, 1);
+        assert!(seen[0].1.is_keyframe && seen[0].1.config_complete && seen[0].1.frame_start);
+        assert!(seen[1..]
+            .iter()
+            .all(|(_, m)| !m.frame_start && !m.is_keyframe && !m.frame_end));
         h.marker = true;
         let last = state.parse(CodecKind::H264, h, &[0x7c, 0x45, 2]).unwrap();
         assert!(last.frame_end && !last.frame_start && !last.is_keyframe);
+        h.rtp_timestamp += 3000;
+        assert!(
+            !state
+                .parse(CodecKind::H264, h, &[0x65, 1])
+                .unwrap()
+                .config_complete
+        );
         assert!(state.parse(CodecKind::H264, h, &[24, 0, 8, 1]).is_none());
     }
     #[test]

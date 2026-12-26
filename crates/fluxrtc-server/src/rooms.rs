@@ -388,6 +388,17 @@ impl<B: MediaBackend> Room<B> {
                 }
                 peer.send(message)
             }
+            MediaEffect::RetirePrivateMid { peer_id, mid } => {
+                if self
+                    .peer(&peer_id)?
+                    .scope
+                    .as_ref()
+                    .is_some_and(|s| s.mid() == mid)
+                {
+                    self.revoke(&peer_id);
+                }
+                Ok(())
+            }
             MediaEffect::Demand(notice) => {
                 if notice.room_id != self.id {
                     return Err(Error::Invalid("wrong_room"));

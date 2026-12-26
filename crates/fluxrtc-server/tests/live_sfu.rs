@@ -35,11 +35,15 @@ impl Drop for App {
 }
 impl App {
     async fn start() -> Self {
+        Self::start_with_ips(vec!["127.0.0.1".parse().unwrap()]).await
+    }
+    async fn start_with_ips(advertised_ips: Vec<std::net::IpAddr>) -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listen = listener.local_addr().unwrap();
         let cfg = ServerConfig {
             listen,
+            advertised_ips,
             udp_mux_port: 0,
             ice_tcp_port: 0,
             stun_turn_port: 0,
@@ -50,7 +54,7 @@ impl App {
         let cfg = server.config();
         assert_ne!(cfg.udp_mux_port, 0);
         assert_ne!(cfg.stun_turn_port, 0);
-        assert_eq!(cfg.ice_tcp_port, cfg.udp_mux_port);
+        assert_ne!(cfg.ice_tcp_port, cfg.udp_mux_port);
         TcpStream::connect((cfg.advertised_ips[0], cfg.ice_tcp_port))
             .await
             .unwrap();
@@ -109,6 +113,8 @@ impl App {
             socket,
             peer,
             seen: vec![],
+            keyframes: vec![],
+            offer: String::new(),
         };
         c.send(FluxClientMsg::Auth {
             protocol_version: PROTOCOL_VERSION,
@@ -168,6 +174,8 @@ struct Client {
     socket: UdpSocket,
     peer: Peer,
     seen: Vec<(CodecKind, Vec<u8>)>,
+    keyframes: Vec<Mid>,
+    offer: String,
 }
 impl Client {
     async fn send(&mut self, msg: FluxClientMsg) {
@@ -194,6 +202,7 @@ impl Client {
     }
     async fn add(&mut self, kind: Kind, dir: Direction, stream: &str) -> Mid {
         let (mid, sdp) = self.peer.offer(kind, dir, stream.into()).unwrap();
+        self.offer = sdp.clone();
         self.send(FluxClientMsg::SdpOffer { sdp }).await;
         let msg = self.recv().await;
         let FluxServerMsg::SdpAnswer { sdp } = msg else {
@@ -222,17 +231,20 @@ impl Client {
         }
     }
     fn publish(&mut self, t: &mut Track, payload: &[u8]) {
+        let step = if t.codec.clock_rate() == 90_000 {
+            3000
+        } else {
+            t.codec.clock_rate() / 50
+        };
+        self.fragment(t, payload, (t.seq as u32 + 1) * step, true);
+    }
+    fn fragment(&mut self, t: &mut Track, payload: &[u8], rtp_timestamp: u32, marker: bool) {
         t.seq += 1;
-        let video = t.codec == CodecKind::H264;
+        let video = t.codec.clock_rate() == 90_000;
         let header = RtpHeaderMeta {
             seq_no: t.seq,
-            rtp_timestamp: t.seq as u32
-                * if video {
-                    3000
-                } else {
-                    t.codec.clock_rate() / 50
-                },
-            marker: true,
+            rtp_timestamp,
+            marker,
             pt: t.edge.dst_pt,
             ..Default::default()
         };
@@ -290,8 +302,13 @@ impl Client {
                 .unwrap();
         }
         while let Some(e) = self.peer.event() {
-            if let PeerEvent::Media(p) = e {
-                self.seen.push((p.codec, p.payload.to_vec()));
+            match e {
+                PeerEvent::Media(p) => self.seen.push((p.codec, p.payload.to_vec())),
+                PeerEvent::Rtc(e) => {
+                    if let fluxrtc_transport::str0m::Event::KeyframeRequest(k) = *e {
+                        self.keyframes.push(k.mid);
+                    }
+                }
             }
         }
     }
@@ -490,4 +507,242 @@ async fn resubscription_replays_complete_h264_gop_without_new_publisher_packets(
         }
     }
     panic!("no cached keyframe replayed");
+}
+
+#[tokio::test]
+async fn publisher_receives_rtcp_keyframe_request_on_cache_miss() {
+    let app = App::start().await;
+    let (mut a, mut b, mut tracks) = app.pair(false).await;
+    for i in 0..300 {
+        if i % 10 == 0 {
+            a.publish(&mut tracks[1], &[0x41, 1, 2]);
+        }
+        pump(&mut a, &mut b).await;
+        // Only str0m's decrypted RTCP event counts, never a WS demand.
+        if a.keyframes.contains(&tracks[1].mid) {
+            assert!(b.seen.is_empty());
+            return;
+        }
+    }
+    panic!("no RTCP request for the source video MID");
+}
+
+async fn subscribe(b: &mut Client, a: &Client, enabled: bool) {
+    b.send(FluxClientMsg::SetSubscription {
+        publisher_id: a.id.clone(),
+        kind: MediaKind::Camera,
+        layer: enabled.then_some(QualityLayer::High),
+    })
+    .await;
+    b.send(FluxClientMsg::Ping { client_ts_us: 1 }).await;
+    assert!(matches!(b.recv().await, FluxServerMsg::Pong { .. }));
+}
+
+#[tokio::test]
+async fn replay_includes_same_timestamp_parameter_sets_before_fragmented_idr() {
+    let app = App::start().await;
+    let (mut a, mut b, mut tracks) = app.pair(false).await;
+    subscribe(&mut b, &a, false).await;
+    let packets: &[&[u8]] = &[
+        &[0x67, 0x42, 0xe0, 0x1f, 0x80],
+        &[0x68, 0xc0],
+        &[0x7c, 0x85, 0x88],
+        &[0x7c, 0x45, 0x84, 0x21],
+    ];
+    for (i, p) in packets.iter().enumerate() {
+        a.fragment(&mut tracks[1], p, 3000, i + 1 == packets.len());
+    }
+    for _ in 0..30 {
+        pump(&mut a, &mut b).await;
+    }
+    assert!(b.seen.is_empty());
+    subscribe(&mut b, &a, true).await;
+    for _ in 0..150 {
+        pump(&mut a, &mut b).await;
+        if b.seen.len() == packets.len() {
+            break;
+        }
+    }
+    assert_eq!(
+        b.seen.iter().map(|(_, p)| p.as_slice()).collect::<Vec<_>>(),
+        packets
+    );
+}
+
+impl Client {
+    async fn renegotiate(&mut self, sdp: String) -> String {
+        self.send(FluxClientMsg::SdpOffer { sdp }).await;
+        let msg = self.recv().await;
+        let FluxServerMsg::SdpAnswer { sdp } = msg else {
+            panic!("expected answer: {msg:?}")
+        };
+        sdp
+    }
+}
+async fn send_video(a: &mut Client, b: &mut Client, t: &mut Track, data: &[u8]) {
+    for i in 0..45 {
+        if i % 10 == 0 {
+            a.publish(t, data);
+        }
+        pump(a, b).await;
+    }
+}
+
+#[tokio::test]
+async fn stopping_source_discards_cached_gop_and_resume_needs_fresh_idr() {
+    let app = App::start().await;
+    let (mut a, mut b, mut tracks) = app.pair(false).await;
+    send_video(&mut a, &mut b, &mut tracks[1], IDR).await;
+    assert!(!b.seen.is_empty());
+    b.seen.clear();
+    let offer = a.offer.clone();
+    let (audio, video) = offer.split_once("m=video").unwrap();
+    let paused = format!(
+        "{audio}m=video{}",
+        video.replace("a=sendonly", "a=inactive")
+    );
+    a.renegotiate(paused).await;
+    subscribe(&mut b, &a, false).await;
+    subscribe(&mut b, &a, true).await;
+    send_video(&mut a, &mut b, &mut tracks[1], IDR).await;
+    assert!(
+        b.seen.is_empty(),
+        "inactive source leaked a cached or new frame"
+    );
+    a.renegotiate(offer).await;
+    send_video(&mut a, &mut b, &mut tracks[1], &[0x41, 1]).await;
+    assert!(b.seen.is_empty(), "resumed delta used previous GOP");
+    send_video(&mut a, &mut b, &mut tracks[1], IDR).await;
+    assert!(b.seen.iter().any(|(_, p)| p == IDR));
+}
+
+#[tokio::test]
+async fn renegotiating_video_to_vp8_replaces_h264_track_and_bindings() {
+    let app = App::start().await;
+    let (mut a, mut b, mut tracks) = app.pair(false).await;
+    send_video(&mut a, &mut b, &mut tracks[1], IDR).await;
+    assert!(!b.seen.is_empty());
+    b.seen.clear();
+    let (audio, video) = a.offer.split_once("m=video ").unwrap();
+    let vp8 = video
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("a=rtpmap:")?
+                .split_once(' ')
+                .filter(|(_, name)| name.eq_ignore_ascii_case("vp8/90000"))
+                .map(|(pt, _)| pt)
+        })
+        .unwrap();
+    let mut sdp = format!(
+        "{audio}m=video {} {vp8}\r\n",
+        video
+            .split_ascii_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    for line in video.lines().skip(1) {
+        if ["a=rtpmap:", "a=fmtp:", "a=rtcp-fb:"].iter().any(|p| {
+            line.strip_prefix(p)
+                .and_then(|v| v.split_once(' '))
+                .is_some_and(|(pt, _)| pt != vp8 && pt != "*")
+        }) {
+            continue;
+        }
+        sdp.push_str(line);
+        sdp.push_str("\r\n");
+    }
+    a.renegotiate(sdp).await;
+    subscribe(&mut b, &a, false).await;
+    subscribe(&mut b, &a, true).await;
+    a.peer.unbind(tracks[1].edge.downlink);
+    let mut t = a.bind(tracks[1].mid, 1, CodecKind::Vp8);
+    t.seq = tracks[1].seq;
+    let frame = &[0x10, 0, 0, 0, 0x9d, 1, 0x2a, 0x10, 0, 0x10, 0];
+    send_video(&mut a, &mut b, &mut t, frame).await;
+    assert!(!b.seen.is_empty(), "no VP8 after switch");
+    assert!(b
+        .seen
+        .iter()
+        .all(|(c, p)| *c == CodecKind::Vp8 && p == frame));
+}
+
+#[tokio::test]
+async fn private_mid_stop_revokes_scope_even_after_resume() {
+    let app = App::start().await;
+    let (mut a, _b, tracks) = app.pair(true).await;
+    app.room
+        .register_companion_lease(&a.id, "assistant", 1, app.server.now_us() + 30_000_000)
+        .unwrap();
+    let mid = tracks[2].mid.to_string();
+    a.send(FluxClientMsg::RequestWhisperGrant {
+        request_id: 81,
+        dedicated_mid: mid.clone(),
+        target_agent_ids: vec!["assistant".into()],
+        ttl_ms: 20_000,
+    })
+    .await;
+    let FluxServerMsg::WhisperGrantIssued {
+        grant, scope_epoch, ..
+    } = a.recv().await
+    else {
+        panic!("missing grant")
+    };
+    let activate = FluxClientMsg::ActivateWhisperTrack {
+        request_id: 81,
+        dedicated_mid: mid,
+        grant,
+    };
+    a.send(activate.clone()).await;
+    assert!(matches!(
+        a.recv().await,
+        FluxServerMsg::WhisperTrackActivated { .. }
+    ));
+    let original = a.offer.clone();
+    let (public, private) = original.rsplit_once("m=audio").unwrap();
+    let sdp = format!(
+        "{public}m=audio{}",
+        private.replace("a=sendonly", "a=inactive")
+    );
+    a.send(FluxClientMsg::SdpOffer { sdp }).await;
+    assert_eq!(
+        a.recv().await,
+        FluxServerMsg::WhisperScopeRevoked { scope_epoch }
+    );
+    assert!(matches!(a.recv().await, FluxServerMsg::SdpAnswer { .. }));
+    a.renegotiate(original).await;
+    a.send(activate).await;
+    assert!(matches!(a.recv().await,FluxServerMsg::Error{code,..} if code=="scope_revoked"));
+}
+
+#[tokio::test]
+async fn advertised_addresses_and_independent_ports_reach_sdp() {
+    let app = App::start_with_ips(vec![
+        "127.0.0.1".parse().unwrap(),
+        "192.0.2.7".parse().unwrap(),
+    ])
+    .await;
+    let mut a = app.client("alice", 1).await;
+    let (_, sdp) = a
+        .peer
+        .offer(Kind::Audio, Direction::SendOnly, "mic".into())
+        .unwrap();
+    let answer = a.renegotiate(sdp).await;
+    let cfg = app.server.config();
+    for ip in &cfg.advertised_ips {
+        for (proto, port) in [("udp", cfg.udp_mux_port), ("tcp", cfg.ice_tcp_port)] {
+            assert!(
+                answer
+                    .lines()
+                    .filter(|line| line.starts_with("a=candidate:"))
+                    .any(|line| {
+                        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+                        fields[2].eq_ignore_ascii_case(proto)
+                            && fields[4] == ip.to_string()
+                            && fields[5] == port.to_string()
+                    }),
+                "missing {proto} {ip} {port}"
+            );
+        }
+    }
 }
