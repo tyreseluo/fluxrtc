@@ -114,6 +114,9 @@ impl App {
     async fn connect(&self) -> (String, Socket) {
         let j = self.join().await;
         let (ws, _) = auth(&j).await;
+        self.room()
+            .register_companion_lease(&j.peer_id, "bot", 1, self.server.now_us() + 180_000_000)
+            .unwrap();
         (j.peer_id, ws)
     }
     fn proposal(&self, owner: &str) -> ActionProposal {
@@ -680,4 +683,296 @@ async fn outbound_sdp_marks_public_mid_and_is_routed_to_its_peer() {
         recv(&mut a, "error").await["code"],
         "dedicated_mid_required"
     );
+}
+
+fn mixed_sdp(private_attrs: &str) -> String {
+    format!("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:mic\r\na=msid:room microphone\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:private\r\n{private_attrs}m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:cam\r\n")
+}
+
+#[tokio::test]
+async fn grant_before_mixed_sdp_survives_answer_and_renegotiation() {
+    let app = App::start().await;
+    let (id, mut a) = app.connect().await;
+    let g = issue(&mut a).await;
+    for _ in 0..2 {
+        send(&mut a, json!({"type":"sdp_offer","sdp":mixed_sdp("")})).await;
+        barrier(&mut a).await;
+        app.room()
+            .emit(fluxrtc_server::MediaEffect::Signal {
+                peer_id: id.clone(),
+                message: FluxServerMsg::SdpAnswer { sdp: mixed_sdp("") },
+            })
+            .unwrap();
+        recv(&mut a, "sdp_answer").await;
+        activate(&mut a, &g).await;
+        barrier(&mut a).await;
+    }
+    assert!(app
+        .room()
+        .inspect_backend(|m| m.is_private_mid(&id, "private")
+            && !m.is_private_mid(&id, "mic")
+            && m.private_route(&id).is_some())
+        .unwrap());
+    assert!(app.room().register_public_mid(&id, "private").is_err());
+    send(
+        &mut a,
+        json!({"type":"sdp_offer","sdp":"m=video 9 RTP/AVP 96\r\na=mid:private\r\n"}),
+    )
+    .await;
+    assert_eq!(recv(&mut a, "error").await["code"], "invalid_private_mid");
+}
+
+#[tokio::test]
+async fn tagged_sdp_before_grant_reserves_audio_across_revoke_and_regrant() {
+    let app = App::start().await;
+    let (id, mut a) = app.connect().await;
+    send(
+        &mut a,
+        json!({"type":"sdp_offer","sdp":mixed_sdp("a=msid:alice alice-whisper\r\n")}),
+    )
+    .await;
+    barrier(&mut a).await;
+    assert!(app
+        .room()
+        .inspect_backend(|m| m.is_private_mid(&id, "private") && m.private_route(&id).is_none())
+        .unwrap());
+    let g = issue(&mut a).await;
+    activate(&mut a, &g).await;
+    send(
+        &mut a,
+        json!({"type":"revoke_whisper_scope","scope_epoch":g["scope_epoch"]}),
+    )
+    .await;
+    recv(&mut a, "whisper_scope_revoked").await;
+    assert!(app.room().register_public_mid(&id, "private").is_err());
+    send(&mut a, json!({"type":"sdp_answer","sdp":mixed_sdp("")})).await;
+    let next = issue(&mut a).await;
+    assert_ne!(g["scope_epoch"], next["scope_epoch"]);
+    activate(&mut a, &next).await;
+    barrier(&mut a).await;
+    assert!(app
+        .room()
+        .inspect_backend(|m| m.private_route(&id).is_some())
+        .unwrap());
+}
+
+#[tokio::test]
+async fn public_sdp_cannot_be_relabeled_by_whisper_attributes_or_requests() {
+    let app = App::start().await;
+    let (_, mut a) = app.connect().await;
+    send(&mut a, json!({"type":"sdp_offer","sdp":mixed_sdp("")})).await;
+    send(
+        &mut a,
+        json!({"type":"sdp_offer","sdp":mixed_sdp("a=ssrc:42 msid:mine-whisper track\r\n")}),
+    )
+    .await;
+    assert_eq!(recv(&mut a, "error").await["code"], "invalid_private_mid");
+    for mid in ["private", "mic", "cam"] {
+        request(&mut a, mid).await;
+        assert_eq!(
+            recv(&mut a, "error").await["code"],
+            "dedicated_mid_required"
+        );
+    }
+}
+
+#[tokio::test]
+async fn self_reported_badge_and_another_owners_lease_cannot_authorize_whisper() {
+    let app = App::start().await;
+    let (_registered, _owner) = app.connect().await;
+    let j = app.join().await;
+    let (mut a, _) = auth(&j).await;
+    request(&mut a, "private").await;
+    assert_eq!(
+        recv(&mut a, "error").await["code"],
+        "invalid_whisper_targets"
+    );
+    send(&mut a,json!({"type":"update_companions","companions":[{"agent_id":"bot","display_name":"new","active":true}]})).await;
+    recv(&mut a, "companions_updated").await;
+    request(&mut a, "private").await;
+    assert_eq!(
+        recv(&mut a, "error").await["code"],
+        "invalid_whisper_targets"
+    );
+    assert!(app
+        .room()
+        .register_companion_lease(&j.peer_id, "bot", 1, app.server.now_us() - 1)
+        .is_err());
+    assert_eq!(app.server.metrics().whisper_grants_issued, 0);
+}
+
+#[tokio::test]
+async fn rotating_generation_invalidates_unactivated_grants_and_active_routes() {
+    let app = App::start().await;
+    let (id, mut a) = app.connect().await;
+    let room = app.room();
+    let end = app.server.now_us() + 90_000_000;
+    let stale = issue(&mut a).await;
+    room.register_companion_lease(&id, "bot", 2, end).unwrap();
+    recv(&mut a, "whisper_scope_revoked").await;
+    activate(&mut a, &stale).await;
+    assert_eq!(recv(&mut a, "error").await["code"], "scope_revoked");
+    let g = issue(&mut a).await;
+    activate(&mut a, &g).await;
+    barrier(&mut a).await;
+    assert!(room.revoke_companion_lease(&id, "bot", 1).is_err());
+    assert!(room
+        .inspect_backend(|b| b.private_route(&id).is_some())
+        .unwrap());
+    room.register_companion_lease(&id, "bot", 3, end).unwrap();
+    assert!(room
+        .inspect_backend(|b| b.private_route(&id).is_none())
+        .unwrap());
+    recv(&mut a, "whisper_scope_revoked").await;
+    room.revoke_companion_lease(&id, "bot", 3).unwrap();
+    assert!(room.register_companion_lease(&id, "bot", 3, end).is_err());
+    request(&mut a, "private").await;
+    assert_eq!(
+        recv(&mut a, "error").await["code"],
+        "invalid_whisper_targets"
+    );
+}
+
+#[tokio::test]
+async fn earliest_target_lease_bounds_grant_and_revokes_multi_agent_route() {
+    let app = App::start().await;
+    let (id, mut a) = app.connect().await;
+    send(
+        &mut a,
+        json!({"type":"update_companions","companions":[
+            {"agent_id":"bot","display_name":"first","active":true},
+            {"agent_id":"second","display_name":"second","active":true}
+        ]}),
+    )
+    .await;
+    recv(&mut a, "companions_updated").await;
+    let req = json!({"type":"request_whisper_grant","dedicated_mid":"private","target_agent_ids":["bot","second"],"ttl_ms":60000});
+    send(&mut a, req.clone()).await;
+    assert_eq!(
+        recv(&mut a, "error").await["code"],
+        "invalid_whisper_targets"
+    );
+    let expires = app.server.now_us() + 300_000;
+    app.room()
+        .register_companion_lease(&id, "second", 1, expires)
+        .unwrap();
+    send(&mut a, req).await;
+    let g = recv(&mut a, "whisper_grant_issued").await;
+    assert_eq!(g["expires_at_us"], expires);
+    activate(&mut a, &g).await;
+    barrier(&mut a).await;
+    assert!(app
+        .room()
+        .inspect_backend(|b| b.private_route(&id).is_some())
+        .unwrap());
+    recv(&mut a, "whisper_scope_revoked").await;
+    assert!(app
+        .room()
+        .inspect_backend(|b| b.private_route(&id).is_none())
+        .unwrap());
+    assert!(app.room().emit(earpiece(&id, "bot", &g)).is_err());
+}
+
+fn earpiece(id: &str, agent: &str, g: &Value) -> fluxrtc_server::MediaEffect {
+    fluxrtc_server::MediaEffect::Signal {
+        peer_id: id.into(),
+        message: FluxServerMsg::AgentEarPieceText {
+            agent_id: agent.into(),
+            scope_epoch: ScopeEpoch(g["scope_epoch"].as_u64().unwrap()),
+            markdown: "private".into(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn earpiece_requires_active_matching_owner_agent_and_scope() {
+    let app = App::start().await;
+    let (id, mut a) = app.connect().await;
+    let (other, mut b) = app.connect().await;
+    recv(&mut a, "peer_joined").await;
+    let room = app.room();
+    let g = issue(&mut a).await;
+    assert!(room.emit(earpiece(&id, "bot", &g)).is_err());
+    activate(&mut a, &g).await;
+    barrier(&mut a).await;
+    assert!(room.emit(earpiece(&other, "bot", &g)).is_err());
+    assert!(room.emit(earpiece(&id, "wrong", &g)).is_err());
+    assert!(room
+        .emit(earpiece(&id, "bot", &json!({"scope_epoch":999})))
+        .is_err());
+    room.emit(earpiece(&id, "bot", &g)).unwrap();
+    assert_eq!(
+        recv(&mut a, "agent_ear_piece_text").await["markdown"],
+        "private"
+    );
+    barrier(&mut b).await;
+    send(
+        &mut a,
+        json!({"type":"revoke_whisper_scope","scope_epoch":g["scope_epoch"]}),
+    )
+    .await;
+    recv(&mut a, "whisper_scope_revoked").await;
+    assert!(room.emit(earpiece(&id, "bot", &g)).is_err());
+    barrier(&mut a).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn queued_earpiece_is_dropped_if_revoked_before_socket_write() {
+    let app = App::start().await;
+    let (id, mut a) = app.connect().await;
+    let room = app.room();
+    let g = issue(&mut a).await;
+    activate(&mut a, &g).await;
+    barrier(&mut a).await;
+    // No yield between enqueue and revoke on this single-thread runtime.
+    room.emit(earpiece(&id, "bot", &g)).unwrap();
+    room.revoke_companion_lease(&id, "bot", 1).unwrap();
+    recv(&mut a, "whisper_scope_revoked").await;
+    barrier(&mut a).await;
+}
+
+#[tokio::test]
+async fn pending_and_dismissed_revisions_replace_receipts_but_approved_is_final() {
+    let app = App::start().await;
+    let (id, mut a) = app.connect().await;
+    let room = app.room();
+    let mut p = app.proposal(&id);
+    room.propose(p.clone()).unwrap();
+    recv(&mut a, "action_proposed").await;
+    let old = decision(&p);
+    assert!(room.propose(p.clone()).is_err());
+    p.version += 1;
+    p.payload_json = r#"{"v":2}"#.into();
+    p.payload_sha256 = ActionProposal::compute_payload_sha256(&p.payload_json);
+    room.propose(p.clone()).unwrap();
+    assert_eq!(
+        recv(&mut a, "action_proposed").await["proposal"]["version"],
+        p.version
+    );
+    send(&mut a, old).await;
+    assert_eq!(recv(&mut a, "error").await["code"], "proposal_mismatch");
+    let mut reject = decision(&p);
+    reject["decision"]["approved"] = json!(false);
+    send(&mut a, reject).await;
+    recv(&mut a, "action_finalized").await;
+    assert_eq!(
+        room.receipt("task").unwrap().unwrap().status,
+        ActionProposalStatus::Dismissed
+    );
+    p.version += 1;
+    p.expires_at_us += 10_000;
+    room.propose(p.clone()).unwrap();
+    assert_eq!(
+        recv(&mut a, "action_proposed").await["proposal"]["status"],
+        "pending"
+    );
+    assert!(room.receipt("task").unwrap().is_none());
+    send(&mut a, decision(&p)).await;
+    assert_eq!(
+        recv(&mut a, "action_finalized").await["receipt"]["status"],
+        "approved"
+    );
+    p.version += 1;
+    assert!(room.propose(p).is_err());
+    assert_eq!(app.server.metrics().proposals_approved, 1);
 }

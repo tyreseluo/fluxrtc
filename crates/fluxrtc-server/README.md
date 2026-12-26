@@ -33,16 +33,26 @@ The authenticated subject must come from the application's identity provider.
   The default backend records bounded SDP/ICE history, tracks subscriptions
   and verified routes, and leaves WebRTC negotiation and RTP to the adapter.
   The configured media ports are advertisements. The daemon binds HTTP only.
-- Public MIDs are tracked per peer connection from SDP or `register_public_mid`.
-  Reserve a separate private MID for a verified whisper track. Grants last at
-  most 60 seconds. The adapter must enforce expiry at packet time and handle
-  synchronous revocation. Badge metadata alone cannot authorize a route.
+- Register each companion through the trusted room handle using
+  `register_companion_lease(owner_peer_id, agent_id, generation, lease_expires_at_us)`.
+  Use `server.now_us()` as the clock. The client badge only reports presence.
+  An active badge and a trusted lease are both required. Replacing an agent
+  requires a higher generation. Rotation, expiry, and
+  `revoke_companion_lease(owner_peer_id, agent_id, generation)` invalidate
+  dependent scopes. A grant lasts at most 60 seconds and cannot outlive a target.
+- Reserve a dedicated audio MID by requesting a whisper grant before SDP or
+  by tagging an audio stream or track ID with the `-whisper` suffix in SDP.
+  Both negotiation directions retain the MID classification. The adapter's
+  `reserve_private_mid` hook must keep that MID off public routes for the
+  connection lifetime, even after revocation. Enforce expiry at packet time.
+  Private text is authorized both on enqueue and immediately before writing.
 - Register proposals with `FluxRoomHandle::propose` or POST an `ActionProposal`
   to `/api/v1/rooms/{room_id}/proposals` using the host passcode as a bearer
   credential. Only the owner's socket receives the proposal and receipt.
   Backend finalization runs once per terminal transition. Use the dispatch ID
-  to deduplicate approved work. Receipts remain accessible through `receipt`
-  for the room lifetime. Persist them in the adapter for durable auditing.
+  to deduplicate approved work. A strictly higher version can replace a
+  non-approved proposal for the same owner and agent. The room handle's
+  `receipt` method returns the current version's receipt. Persist them in the adapter for durable auditing.
 - Read `/healthz` for advertised configuration and `/api/v1/metrics` for room
   and participant counts, badge counts, grant counters, proposal counts and uptime.
   End rooms via `FluxRoomHandle::end`. Restarting discards all in-memory state.

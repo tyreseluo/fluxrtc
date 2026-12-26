@@ -1,4 +1,7 @@
-use crate::{rooms::Room, Error, FluxRoomHandle, FluxServer, MediaBackend, Result};
+use crate::{
+    rooms::{Outbound, Room},
+    Error, FluxRoomHandle, FluxServer, MediaBackend, Result,
+};
 use axum::extract::ws::{Message, WebSocket};
 use fluxrtc_proto::{
     sanitize_companions, FluxClientMsg as Client, FluxServerMsg as Event, WhisperGrantSigner,
@@ -75,7 +78,7 @@ impl<B: MediaBackend> Room<B> {
                     self.register_sdp(id, sdp)?;
                 }
                 for effect in self.backend.signal(id, msg)? {
-                    self.emit(effect)?;
+                    self.emit(effect, now)?;
                 }
                 Ok(())
             }
@@ -86,7 +89,7 @@ impl<B: MediaBackend> Room<B> {
 struct Connection<B: MediaBackend> {
     handle: FluxRoomHandle<B>,
     peer: String,
-    events: mpsc::Receiver<Event>,
+    events: mpsc::Receiver<Outbound>,
     closed: oneshot::Receiver<()>,
 }
 impl<B: MediaBackend> Drop for Connection<B> {
@@ -124,16 +127,36 @@ fn authenticate<B: MediaBackend>(server: &FluxServer<B>, text: &str) -> Result<C
     })
 }
 
-async fn send(socket: &mut WebSocket, event: Event) -> bool {
-    let Ok(json) = serde_json::to_string(&event) else {
-        return false;
-    };
+impl<B: MediaBackend> Connection<B> {
+    fn prepare(&self, frame: Outbound) -> Option<Message> {
+        match frame {
+            Outbound::Broadcast(json) => Some(Message::Text(json.as_ref().into())),
+            Outbound::Direct(event) => {
+                let text = Message::Text(serde_json::to_string(&event).ok()?.into());
+                // Check after serialization and immediately before handing the
+                // frame to the socket. A revoke can overtake a queued reply.
+                if let Event::AgentEarPieceText {
+                    agent_id,
+                    scope_epoch,
+                    ..
+                } = event.as_ref()
+                {
+                    self.handle
+                        .access(|room, now| {
+                            room.peer(&self.peer)?
+                                .authorize_earpiece(agent_id, *scope_epoch, now)
+                        })
+                        .ok()?;
+                }
+                Some(text)
+            }
+        }
+    }
+}
+
+async fn send(socket: &mut WebSocket, message: Message) -> bool {
     matches!(
-        timeout(
-            Duration::from_secs(5),
-            socket.send(Message::Text(json.into()))
-        )
-        .await,
+        timeout(Duration::from_secs(5), socket.send(message)).await,
         Ok(Ok(()))
     )
 }
@@ -146,7 +169,9 @@ pub(crate) async fn serve<B: MediaBackend>(server: FluxServer<B>, mut socket: We
     let mut conn = match auth {
         Ok(c) => c,
         Err(e) => {
-            send(&mut socket, error(e)).await;
+            if let Ok(json) = serde_json::to_string(&error(e)) {
+                send(&mut socket, Message::Text(json.into())).await;
+            }
             return;
         }
     };
@@ -162,7 +187,8 @@ pub(crate) async fn serve<B: MediaBackend>(server: FluxServer<B>, mut socket: We
             }
             event = conn.events.recv() => {
                 let Some(event) = event else { break };
-                if !send(&mut socket, event).await {
+                let Some(message) = conn.prepare(event) else { continue };
+                if !send(&mut socket, message).await {
                     break;
                 }
             }
@@ -184,5 +210,59 @@ pub(crate) async fn serve<B: MediaBackend>(server: FluxServer<B>, mut socket: We
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{InMemorySignalingMediaBackend, ServerConfig};
+    use fluxrtc_proto::JoinRoomRequest;
+    use std::sync::Arc;
+
+    fn connected(server: &FluxServer) -> Connection<InMemorySignalingMediaBackend> {
+        let j = server
+            .room("shared")
+            .unwrap()
+            .join(JoinRoomRequest {
+                protocol_version: PROTOCOL_VERSION,
+                display_name: "Alice".into(),
+                passcode: None,
+                resume_ticket: None,
+                companions: vec![],
+            })
+            .unwrap();
+        let auth = Client::Auth {
+            protocol_version: PROTOCOL_VERSION,
+            session_ticket: j.session_ticket,
+        };
+        let mut conn = authenticate(server, &serde_json::to_string(&auth).unwrap()).unwrap();
+        assert!(matches!(conn.events.try_recv(), Ok(Outbound::Direct(_))));
+        conn
+    }
+
+    #[test]
+    fn recipients_share_one_serialized_roster_frame() {
+        let server = FluxServer::new(ServerConfig::default());
+        server
+            .create_room(crate::CreateRoomRequest {
+                room_id: Some("shared".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut a = connected(&server);
+        let mut b = connected(&server);
+        a.events.try_recv().unwrap();
+        let c = connected(&server);
+        let (Outbound::Broadcast(x), Outbound::Broadcast(y)) =
+            (a.events.try_recv().unwrap(), b.events.try_recv().unwrap())
+        else {
+            panic!("expected shared frames");
+        };
+        assert!(Arc::ptr_eq(&x, &y));
+        let Event::PeerJoined { participant } = serde_json::from_str(&x).unwrap() else {
+            panic!("expected peer_joined");
+        };
+        assert_eq!(participant.peer_id, c.peer);
     }
 }

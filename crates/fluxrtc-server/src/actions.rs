@@ -44,13 +44,19 @@ impl<B: MediaBackend> Room<B> {
         {
             return Err(Error::Invalid("invalid_proposal"));
         }
-        if !self.peer(&p.owner_peer_id)?.has_agent(&p.agent_id) {
+        if !self.peer(&p.owner_peer_id)?.has_badge(&p.agent_id) {
             return Err(Error::Forbidden("agent_not_active"));
         }
-        if self.actions.contains_key(&p.proposal_id) {
-            return Err(Error::Conflict("proposal_exists"));
-        }
-        if self.actions.len() >= MAX_PROPOSALS {
+        if let Some(entry) = self.actions.get(&p.proposal_id) {
+            let old = &entry.proposal;
+            if old.status == Status::Approved
+                || p.version <= old.version
+                || old.owner_peer_id != p.owner_peer_id
+                || old.agent_id != p.agent_id
+            {
+                return Err(Error::Conflict("proposal_exists"));
+            }
+        } else if self.actions.len() >= MAX_PROPOSALS {
             return Err(Error::Busy);
         }
         self.peer(&p.owner_peer_id)?.send(Event::ActionProposed {
@@ -114,6 +120,7 @@ impl<B: MediaBackend> Room<B> {
             status,
             dispatch_id,
         };
+        entry.proposal.status = status;
         entry.receipt = Some(receipt.clone());
         self.backend.finalized(&entry.proposal, &receipt);
         if let Some(owner) = self.peers.get_mut(&entry.proposal.owner_peer_id) {
@@ -140,7 +147,7 @@ impl<B: MediaBackend> Room<B> {
                 || !room
                     .peers
                     .get(&p.owner_peer_id)
-                    .is_some_and(|owner| owner.has_agent(&p.agent_id))
+                    .is_some_and(|owner| owner.has_badge(&p.agent_id))
         });
     }
 }

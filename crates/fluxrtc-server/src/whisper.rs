@@ -1,14 +1,22 @@
-use crate::{rooms::Room, Error, MediaBackend, Result};
+use crate::{
+    rooms::{Peer, Room},
+    Error, MediaBackend, Result,
+};
 use fluxrtc_proto::{
     FluxServerMsg as Event, ScopeEpoch, SignedWhisperGrant, Tick, WhisperGrantClaims,
-    WhisperGrantSigner, MAX_COMPANION_AGENTS_PER_OWNER,
+    WhisperGrantSigner, MAX_AGENT_ID_CHARS, MAX_COMPANION_AGENTS_PER_OWNER,
 };
 use std::sync::atomic::Ordering;
 
-const MAX_MIDS: usize = 128;
+pub(crate) struct Lease {
+    generation: u64,
+    expires: u64,
+}
 const MAX_TTL_MS: u32 = 60_000;
 pub(crate) struct Scope {
     claims: WhisperGrantClaims,
+    // Same order as the signed target_agent_ids. Only the server creates these bindings.
+    generations: Vec<u64>,
     active: bool,
 }
 
@@ -18,39 +26,95 @@ impl Scope {
     }
 }
 
-fn valid_mid(mid: &str) -> bool {
-    !mid.is_empty() && mid.len() <= 64 && mid.bytes().all(|b| b.is_ascii_graphic())
+impl Peer {
+    fn lease(&self, agent: &str, now: u64) -> Option<&Lease> {
+        self.leases
+            .get(agent)
+            .filter(|l| l.expires >= now && self.has_badge(agent))
+    }
+    fn scope_valid(&self, scope: &Scope, now: u64) -> bool {
+        let claims = &scope.claims;
+        claims.owner_peer_id == self.summary.peer_id
+            && now < claims.expires_at_us
+            && claims.target_agent_ids.len() == scope.generations.len()
+            && claims
+                .target_agent_ids
+                .iter()
+                .zip(&scope.generations)
+                .all(|(id, generation)| {
+                    self.lease(id, now)
+                        .is_some_and(|l| l.generation == *generation)
+                })
+    }
+    pub fn authorize_earpiece(&self, agent: &str, epoch: ScopeEpoch, now: u64) -> Result<()> {
+        if self.scope.as_ref().is_some_and(|s| {
+            s.active
+                && s.claims.scope_epoch == epoch
+                && s.claims.target_agent_ids.iter().any(|id| id == agent)
+                && self.scope_valid(s, now)
+        }) {
+            Ok(())
+        } else {
+            Err(Error::Forbidden("earpiece_scope_denied"))
+        }
+    }
+    fn targets(&self, agent: &str) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(|s| s.claims.target_agent_ids.iter().any(|id| id == agent))
+    }
 }
 
 impl<B: MediaBackend> Room<B> {
-    pub fn register_sdp(&mut self, id: &str, sdp: &str) -> Result<()> {
-        let mids: Vec<_> = sdp
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("a=mid:").map(str::trim))
-            .take(MAX_MIDS + 1)
-            .collect();
-        self.add_public_mids(id, &mids)
+    pub fn register_lease(
+        &mut self,
+        owner: &str,
+        agent: &str,
+        generation: u64,
+        expires: u64,
+        now: u64,
+    ) -> Result<()> {
+        if agent.is_empty()
+            || agent.trim() != agent
+            || agent.chars().any(char::is_control)
+            || agent.chars().count() > MAX_AGENT_ID_CHARS
+            || expires < now
+        {
+            return Err(Error::Invalid("invalid_lease"));
+        }
+        let peer = self.peer(owner)?;
+        if let Some(old) = peer.leases.get(agent) {
+            if generation < old.generation
+                || (generation == old.generation && (old.expires < now || expires < old.expires))
+            {
+                return Err(Error::Conflict("stale_generation"));
+            }
+            if generation != old.generation && peer.targets(agent) {
+                self.revoke(owner);
+            }
+        }
+        self.peer(owner)?.leases.insert(
+            agent.into(),
+            Lease {
+                generation,
+                expires,
+            },
+        );
+        Ok(())
     }
 
-    // MIDs are local to the publishing peer connection. Never recycle a
-    // previously private MID as public, even after a grant has been revoked.
-    pub fn add_public_mids(&mut self, id: &str, mids: &[&str]) -> Result<()> {
-        let peer = self.peer(id)?;
-        if mids.len() > MAX_MIDS
-            || mids
-                .iter()
-                .any(|mid| !valid_mid(mid) || peer.private_mids.contains(*mid))
-        {
-            return Err(Error::Invalid("invalid_public_mid"));
+    pub fn revoke_lease(&mut self, owner: &str, agent: &str, generation: u64) -> Result<()> {
+        let peer = self.peer(owner)?;
+        let lease = peer
+            .leases
+            .get_mut(agent)
+            .filter(|l| l.generation == generation)
+            .ok_or(Error::Conflict("stale_generation"))?;
+        // Keep the generation watermark so a delayed registration cannot resurrect it.
+        lease.expires = 0;
+        if peer.targets(agent) {
+            self.revoke(owner);
         }
-        let new = mids
-            .iter()
-            .filter(|mid| !peer.public_mids.contains(**mid))
-            .count();
-        if peer.public_mids.len() + new > MAX_MIDS {
-            return Err(Error::Busy);
-        }
-        peer.public_mids.extend(mids.iter().map(|m| m.to_string()));
         Ok(())
     }
 
@@ -64,27 +128,28 @@ impl<B: MediaBackend> Room<B> {
         now: u64,
     ) -> Result<()> {
         let peer = self.peer(id)?;
-        if !valid_mid(&mid) || peer.public_mids.contains(&mid) {
-            return Err(Error::Invalid("dedicated_mid_required"));
-        }
-        if !peer.private_mids.contains(&mid) && peer.private_mids.len() >= MAX_MIDS {
-            return Err(Error::Busy);
-        }
-        if targets.is_empty()
-            || targets.len() > MAX_COMPANION_AGENTS_PER_OWNER
-            || targets
-                .iter()
-                .enumerate()
-                .any(|(i, t)| !peer.has_agent(t) || targets[..i].contains(t))
-        {
-            return Err(Error::Forbidden("invalid_whisper_targets"));
-        }
         if ttl == 0 {
             return Err(Error::Invalid("invalid_ttl"));
         }
+        let invalid = Error::Forbidden("invalid_whisper_targets");
+        if targets.is_empty() || targets.len() > MAX_COMPANION_AGENTS_PER_OWNER {
+            return Err(invalid);
+        }
+        let mut expires_at_us = now + u64::from(ttl.min(MAX_TTL_MS)) * 1000;
+        let mut generations = Vec::with_capacity(targets.len());
+        for (i, agent) in targets.iter().enumerate() {
+            if targets[..i].contains(agent) {
+                return Err(invalid);
+            }
+            let lease = peer.lease(agent, now).ok_or(invalid)?;
+            // Even an adapter checking only the signed deadline must stop
+            // forwarding by the earliest target's lease expiry.
+            expires_at_us = expires_at_us.min(lease.expires);
+            generations.push(lease.generation);
+        }
+        self.reserve_private_mid(id, &mid)?;
         self.next_scope = self.next_scope.checked_add(1).ok_or(Error::Busy)?;
         let scope_epoch = ScopeEpoch(self.next_scope);
-        let expires_at_us = now + u64::from(ttl.min(MAX_TTL_MS)) * 1000;
         let claims = WhisperGrantClaims {
             room_id: self.id.clone(),
             room_epoch: self.epoch,
@@ -101,9 +166,9 @@ impl<B: MediaBackend> Room<B> {
         self.revoke(id);
         self.schedule_sweep(expires_at_us);
         let peer = self.peer(id)?;
-        peer.private_mids.insert(mid.clone());
         peer.scope = Some(Scope {
             claims,
+            generations,
             active: false,
         });
         peer.send(Event::WhisperGrantIssued {
@@ -127,15 +192,18 @@ impl<B: MediaBackend> Room<B> {
         let verified = signer
             .verify(grant, &self.id, self.epoch, id, mid, Tick(now))
             .map_err(|_| Error::Forbidden("invalid_grant"))?;
-        let scope = self
+        let peer = self
             .peers
             .get_mut(id)
-            .and_then(|p| p.scope.as_mut())
-            .filter(|scope| &scope.claims == verified.claims())
+            .ok_or(Error::Missing("peer_missing"))?;
+        let scope = peer
+            .scope
+            .as_ref()
+            .filter(|s| &s.claims == verified.claims() && peer.scope_valid(s, now))
             .ok_or(Error::Forbidden("scope_revoked"))?;
         if !scope.active {
             self.backend.activate(verified)?;
-            scope.active = true;
+            peer.scope.as_mut().expect("checked scope").active = true;
         }
         Ok(())
     }
@@ -160,12 +228,7 @@ impl<B: MediaBackend> Room<B> {
         let ids: Vec<_> = self
             .peers
             .iter()
-            .filter(|(_, p)| {
-                p.scope.as_ref().is_some_and(|s| {
-                    now >= s.claims.expires_at_us
-                        || s.claims.target_agent_ids.iter().any(|t| !p.has_agent(t))
-                })
-            })
+            .filter(|(_, p)| p.scope.as_ref().is_some_and(|s| !p.scope_valid(s, now)))
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {

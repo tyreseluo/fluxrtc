@@ -6,6 +6,7 @@ mod actions;
 mod api;
 mod backend;
 mod config;
+mod mids;
 mod rooms;
 mod whisper;
 mod ws;
@@ -246,8 +247,36 @@ impl<B: MediaBackend> FluxRoomHandle<B> {
     pub fn ban_peer(&self, peer: &str) -> Result<()> {
         self.access(|r, _| r.ban(peer))
     }
+    /// Trusted runtime only. Generation numbers increase on replacement.
+    /// Times use the same microsecond clock as FluxServer::now_us.
+    pub fn register_companion_lease(
+        &self,
+        owner_peer_id: &str,
+        agent_id: &str,
+        generation: u64,
+        lease_expires_at_us: u64,
+    ) -> Result<()> {
+        self.access(|r, now| {
+            r.register_lease(
+                owner_peer_id,
+                agent_id,
+                generation,
+                lease_expires_at_us,
+                now,
+            )
+        })
+    }
+    /// A delayed removal cannot cancel a newer generation.
+    pub fn revoke_companion_lease(
+        &self,
+        owner_peer_id: &str,
+        agent_id: &str,
+        generation: u64,
+    ) -> Result<()> {
+        self.access(|r, _| r.revoke_lease(owner_peer_id, agent_id, generation))
+    }
     pub fn register_public_mid(&self, peer: &str, mid: &str) -> Result<()> {
-        self.access(|r, _| r.add_public_mids(peer, &[mid]))
+        self.access(|r, _| r.register_public_mid(peer, mid))
     }
     pub fn propose(&self, p: ActionProposal) -> Result<()> {
         self.access(|r, now| r.propose(p, now))
@@ -256,7 +285,7 @@ impl<B: MediaBackend> FluxRoomHandle<B> {
         self.access(|r, _| r.receipt(id))
     }
     pub fn emit(&self, effect: MediaEffect) -> Result<()> {
-        self.access(|r, _| r.emit(effect))
+        self.access(|r, now| r.emit(effect, now))
     }
     pub fn inspect_backend<T>(&self, f: impl FnOnce(&B) -> T) -> Result<T> {
         self.access(|r, _| Ok(f(&r.backend)))

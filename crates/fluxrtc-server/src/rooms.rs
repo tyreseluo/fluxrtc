@@ -1,7 +1,7 @@
 use crate::{
     actions::Entry,
     config::{mac, random_id},
-    whisper::Scope,
+    whisper::{Lease, Scope},
     Counters, Error, Inner, MediaBackend, MediaEffect, Result,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -76,17 +76,28 @@ struct Pending {
     expires: u64,
     tag: String,
 }
+// Only roster events can take the shared path. Private events retain their
+// typed authorization context until the last check at socket egress.
+pub(crate) enum Outbound {
+    Broadcast(Arc<str>),
+    Direct(Box<Event>),
+}
+
 pub(crate) struct Peer {
     pub summary: ParticipantSummary,
     subject: String,
-    tx: mpsc::Sender<Event>,
+    tx: mpsc::Sender<Outbound>,
     close: Option<oneshot::Sender<()>>,
     pub public_mids: HashSet<String>,
     pub private_mids: HashSet<String>,
+    pub leases: HashMap<String, Lease>,
     pub scope: Option<Scope>,
 }
 impl Peer {
     pub fn send(&mut self, event: Event) -> Result<()> {
+        self.enqueue(Outbound::Direct(Box::new(event)))
+    }
+    fn enqueue(&mut self, event: Outbound) -> Result<()> {
         // Never block an entire room on a slow socket. A dropped close sender
         // also wakes the writer if the room ends or the subject is banned.
         self.tx.try_send(event).map_err(|_| {
@@ -94,7 +105,7 @@ impl Peer {
             Error::Busy
         })
     }
-    pub fn has_agent(&self, id: &str) -> bool {
+    pub fn has_badge(&self, id: &str) -> bool {
         self.summary
             .companions
             .iter()
@@ -297,7 +308,7 @@ impl<B: MediaBackend> Room<B> {
         &mut self,
         id: &str,
         tag: &str,
-        tx: mpsc::Sender<Event>,
+        tx: mpsc::Sender<Outbound>,
         close: oneshot::Sender<()>,
     ) -> Result<()> {
         let invalid = Error::Forbidden("invalid_session");
@@ -318,6 +329,7 @@ impl<B: MediaBackend> Room<B> {
             close: Some(close),
             public_mids: HashSet::new(),
             private_mids: HashSet::new(),
+            leases: HashMap::new(),
             scope: None,
         };
         let participants = self
@@ -344,17 +356,37 @@ impl<B: MediaBackend> Room<B> {
         self.peers.get_mut(id).ok_or(Error::Missing("peer_missing"))
     }
     pub fn broadcast(&mut self, event: Event) {
+        if self.peers.is_empty()
+            || !matches!(
+                event,
+                Event::PeerJoined { .. } | Event::PeerLeft { .. } | Event::CompanionsUpdated { .. }
+            )
+        {
+            return;
+        }
+        let json: Arc<str> = serde_json::to_string(&event)
+            .expect("serializable roster event")
+            .into();
         for p in self.peers.values_mut() {
-            let _ = p.send(event.clone());
+            let _ = p.enqueue(Outbound::Broadcast(Arc::clone(&json)));
         }
     }
-    pub fn emit(&mut self, effect: MediaEffect) -> Result<()> {
+    pub fn emit(&mut self, effect: MediaEffect, now: u64) -> Result<()> {
         match effect {
             MediaEffect::Signal { peer_id, message } => {
                 if let Event::SdpOffer { sdp } | Event::SdpAnswer { sdp } = &message {
                     self.register_sdp(&peer_id, sdp)?;
                 }
-                self.peer(&peer_id)?.send(message)
+                let peer = self.peer(&peer_id)?;
+                if let Event::AgentEarPieceText {
+                    agent_id,
+                    scope_epoch,
+                    ..
+                } = &message
+                {
+                    peer.authorize_earpiece(agent_id, *scope_epoch, now)?;
+                }
+                peer.send(message)
             }
             MediaEffect::Demand(notice) => {
                 if notice.room_id != self.id {

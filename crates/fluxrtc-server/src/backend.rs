@@ -5,7 +5,7 @@ use fluxrtc_proto::{
     ActionProposal, ActionReceipt, DegradeReason, FluxClientMsg, FluxServerMsg, LayerDemandNotice,
     MediaKind, ParticipantSummary, QualityLayer, ScopeEpoch, VerifiedWhisperGrant,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub enum MediaEffect {
     Signal {
@@ -19,6 +19,9 @@ pub trait MediaBackend: Send + 'static {
     fn joined(&mut self, participant: &ParticipantSummary);
     fn left(&mut self, peer_id: &str);
     fn companions_changed(&mut self, participant: &ParticipantSummary);
+    /// Mark this audio MID private before handling SDP. Drop its media unless
+    /// activated with a verified grant. Revocation must never make it public.
+    fn reserve_private_mid(&mut self, peer_id: &str, mid: &str);
     /// SDP, ICE, subscription and cancel-turn messages only.
     fn signal(&mut self, peer_id: &str, message: FluxClientMsg) -> Result<Vec<MediaEffect>>;
     /// Enforce the verified expiry at packet time, even if control I/O stalls.
@@ -36,6 +39,7 @@ pub struct InMemorySignalingMediaBackend {
     pub(crate) room_id: String,
     history: HashMap<String, VecDeque<FluxClientMsg>>,
     subscriptions: HashMap<(String, String, MediaKind), QualityLayer>,
+    private_mids: HashMap<String, HashSet<String>>,
     routes: HashMap<String, VerifiedWhisperGrant>,
 }
 
@@ -49,6 +53,11 @@ impl InMemorySignalingMediaBackend {
     pub fn signals(&self, peer: &str) -> impl Iterator<Item = &FluxClientMsg> {
         self.history.get(peer).into_iter().flatten()
     }
+    pub fn is_private_mid(&self, peer: &str, mid: &str) -> bool {
+        self.private_mids
+            .get(peer)
+            .is_some_and(|mids| mids.contains(mid))
+    }
     pub fn private_route(&self, peer: &str) -> Option<&VerifiedWhisperGrant> {
         self.routes.get(peer)
     }
@@ -60,11 +69,18 @@ impl MediaBackend for InMemorySignalingMediaBackend {
     }
     fn left(&mut self, peer: &str) {
         self.history.remove(peer);
+        self.private_mids.remove(peer);
         self.routes.remove(peer);
         self.subscriptions
             .retain(|(source, target, _), _| source != peer && target != peer);
     }
     fn companions_changed(&mut self, _: &ParticipantSummary) {}
+    fn reserve_private_mid(&mut self, peer_id: &str, mid: &str) {
+        self.private_mids
+            .entry(peer_id.into())
+            .or_default()
+            .insert(mid.into());
+    }
     fn signal(&mut self, peer: &str, message: FluxClientMsg) -> Result<Vec<MediaEffect>> {
         if let FluxClientMsg::SetSubscription {
             publisher_id,
@@ -123,5 +139,8 @@ impl MediaBackend for InMemorySignalingMediaBackend {
         }
     }
     fn proposed(&mut self, _: &ActionProposal) {}
-    fn finalized(&mut self, _: &ActionProposal, _: &ActionReceipt) {}
+    fn finalized(&mut self, proposal: &ActionProposal, receipt: &ActionReceipt) {
+        debug_assert_eq!(proposal.status, receipt.status);
+        debug_assert_eq!(proposal.version, receipt.version);
+    }
 }
