@@ -55,6 +55,13 @@ struct Subscription {
     controller: LayerController,
     temporal: TemporalLayer,
     reset: bool,
+    awaiting_keyframe: bool,
+}
+impl Subscription {
+    fn wait_for_keyframe(&mut self) {
+        self.reset = true;
+        self.awaiting_keyframe = true;
+    }
 }
 struct Grant {
     live: AtomicBool,
@@ -76,15 +83,28 @@ pub struct EdgeSnapshot {
     pub epoch: ScopeEpoch,
     pub edges: Box<[ForwardEdge]>,
     grant: Option<Arc<Grant>>,
-    until: Tick,
+    edge_until: Box<[Tick]>,
+}
+impl EdgeSnapshot {
+    /// Lease checks are independent for each edge. Also check the reader's
+    /// snapshot identity before dispatch to detect topology changes.
+    pub fn edge_is_live(&self, index: usize, now: Tick) -> bool {
+        self.edge_until
+            .get(index)
+            .is_some_and(|until| now <= *until)
+            && self.grant.as_ref().is_none_or(|g| g.valid(now))
+    }
 }
 impl EdgeReader {
+    /// Short-lived batch read. Drop before yielding to another task.
+    pub fn load_guard(&self) -> arc_swap::Guard<Arc<EdgeSnapshot>> {
+        self.0.load()
+    }
     pub fn load(&self) -> Arc<EdgeSnapshot> {
         self.0.load_full()
     }
     pub fn is_current(&self, snapshot: &Arc<EdgeSnapshot>, now: Tick) -> bool {
         Arc::ptr_eq(snapshot, &self.0.load())
-            && now <= snapshot.until
             && snapshot.grant.as_ref().is_none_or(|g| g.valid(now))
     }
 }
@@ -111,7 +131,7 @@ impl Drop for Track {
                 epoch: self.epoch,
                 edges: Box::default(),
                 grant: None,
-                until: Tick::ZERO,
+                edge_until: Box::default(),
             }));
         }
     }
@@ -138,28 +158,22 @@ impl Track {
         }
     }
     fn replace(&mut self, edges: Vec<ForwardEdge>, peers: &DenseSlab<PeerKey, Peer>) {
-        let mut until = Tick(u64::MAX);
-        for key in edges
+        let lease = |key| match &peers.get(key).expect("registered endpoint").entity {
+            EntityKind::CompanionAgent {
+                lease_expires_at, ..
+            } => *lease_expires_at,
+            _ => Tick(u64::MAX),
+        };
+        let publisher_until = lease(self.publisher);
+        let edge_until = edges
             .iter()
-            .map(|e| e.downlink.peer)
-            .chain([self.publisher])
-        {
-            if let Some(Peer {
-                entity:
-                    EntityKind::CompanionAgent {
-                        lease_expires_at, ..
-                    },
-                ..
-            }) = peers.get(key)
-            {
-                until = until.min(*lease_expires_at)
-            }
-        }
+            .map(|e| publisher_until.min(lease(e.downlink.peer)))
+            .collect();
         self.snapshot = Arc::new(EdgeSnapshot {
             edges: edges.into_boxed_slice(),
             epoch: self.epoch,
             grant: self.grant.clone(),
-            until,
+            edge_until,
         });
         self.reader.0.store(self.snapshot.clone());
     }
@@ -331,28 +345,55 @@ impl Router {
     pub fn reader(&self, key: TrackKey) -> Option<EdgeReader> {
         self.tracks.get(key).map(|t| t.reader.clone())
     }
-    /// Validate a queued delivery against the current subscriber generation,
-    /// chosen spatial layer, scope and lease immediately before dispatch.
-    pub fn downlink_valid(&self, key: TrackKey, edge: &ForwardEdge, now: Tick) -> bool {
-        let Some(track) = self.tracks.get(key) else {
-            return false;
-        };
-        let Some(publisher) = self.peers.get(track.publisher) else {
-            return false;
-        };
-        let Some(peer) = self.peers.get(edge.downlink.peer) else {
-            return false;
-        };
-        let Some(sub) = peer.links.get(edge.downlink) else {
-            return false;
-        };
-        sub.track == key
-            && track.epoch == edge.scope_epoch
-            && track.layer(sub.controller.layer()) == edge.target_layer
-            && (!track.kind.is_video() || edge.target_layer != QualityLayer::AudioOnly)
+    fn delivery(
+        &self,
+        link: DownlinkKey,
+        layer: QualityLayer,
+        now: Tick,
+    ) -> Option<(TrackKey, &Track, &Peer)> {
+        let peer = self.peers.get(link.peer)?;
+        let sub = peer.links.get(link)?;
+        let track = self.tracks.get(sub.track)?;
+        let publisher = self.peers.get(track.publisher)?;
+        (track.layer(sub.controller.layer()) == layer
+            && (!track.kind.is_video() || layer != QualityLayer::AudioOnly)
             && now >= track.last_private_arrival
             && track.valid(publisher, now)
-            && track.authorized(edge.downlink.peer, peer, publisher, now)
+            && track.authorized(link.peer, peer, publisher, now))
+        .then_some((sub.track, track, peer))
+    }
+
+    /// Recheck the original edge at dispatch, including subscription generation.
+    pub fn downlink_valid(&self, key: TrackKey, edge: &ForwardEdge, now: Tick) -> bool {
+        self.delivery(edge.downlink, edge.target_layer, now)
+            .is_some_and(|(k, t, _)| k == key && t.epoch == edge.scope_epoch)
+    }
+
+    /// Use the original edge at dequeue, never a fresh lookup by peer ID.
+    /// Consent withdrawal retires all the peer's downlinks before re-grant.
+    pub fn tap_valid(&self, edge: &ForwardEdge, now: Tick) -> bool {
+        self.delivery(edge.downlink, edge.target_layer, now)
+            .is_some_and(|(_, t, p)| {
+                t.kind == MediaKind::Audio
+                    && t.epoch == edge.scope_epoch
+                    && !matches!(p.entity, EntityKind::Human)
+            })
+    }
+
+    /// Check spatial selection, decoder configuration and authorization again
+    /// at the scheduled deadline, including after subscriber slot reuse.
+    pub fn replay_valid(
+        &self,
+        link: DownlinkKey,
+        layer: QualityLayer,
+        config_epoch: u64,
+        now: Tick,
+    ) -> bool {
+        self.delivery(link, layer, now).is_some_and(|(_, t, _)| {
+            t.layers
+                .iter()
+                .any(|(q, c)| *q == layer && c.config_epoch == config_epoch)
+        })
     }
 
     /// Audio uses an empty layer list. For single-encoding video, supply one
@@ -406,10 +447,9 @@ impl Router {
         {
             return Err(RouterError::Unauthorized);
         }
-        if c.scope_epoch.0 == u64::MAX
-            || r.scopes
-                .get(&p.id)
-                .is_some_and(|last| *last >= c.scope_epoch)
+        if r.scopes
+            .get(&p.id)
+            .is_some_and(|last| *last >= c.scope_epoch)
         {
             return Err(RouterError::StaleEpoch);
         }
@@ -522,7 +562,7 @@ impl Router {
             edges: Box::default(),
             epoch,
             grant: grant.clone(),
-            until: Tick(u64::MAX),
+            edge_until: Box::default(),
         });
         let reader = EdgeReader(Arc::new(ArcSwap::from(snapshot.clone())));
         let key = self
@@ -580,6 +620,7 @@ impl Router {
                 controller: LayerController::new(options.layer),
                 temporal: options.temporal,
                 reset: true,
+                awaiting_keyframe: t.kind.is_video(),
             })
             .ok_or(RouterError::Capacity)?;
         let mut edges = t.snapshot.edges.to_vec();
@@ -590,6 +631,9 @@ impl Router {
             target_layer: layer,
             scope_epoch: t.epoch,
         });
+        if let Some(cache) = t.cache(layer) {
+            cache.pending_pli = true;
+        }
         t.replace(edges, &self.peers);
         self.demand(key, DegradeReason::SubscriberChoice, effects);
         Ok(link)
@@ -660,8 +704,11 @@ impl Router {
             return Ok(());
         }
         e.target_layer = layer;
-        s.reset = true;
+        s.wait_for_keyframe();
         let key = s.track;
+        if let Some(cache) = t.cache(layer) {
+            cache.pending_pli = true;
+        }
         t.replace(edges, &self.peers);
         self.demand(key, reason, effects);
         Ok(())
@@ -669,7 +716,7 @@ impl Router {
     /// Retire both directions before publishing the empty snapshots. Keeping
     /// the root track until unpublish gives stale ingress an explicit rejection.
     pub fn revoke_whisper_scope(&mut self, key: TrackKey) -> Result<ScopeEpoch> {
-        let t = self.tracks.get(key).ok_or(RouterError::Missing)?;
+        let t = self.tracks.get(key).ok_or(RouterError::StaleEpoch)?;
         if !matches!(t.scope, VoiceScope::Whisper { .. }) {
             return Err(RouterError::Unauthorized);
         }
@@ -677,7 +724,9 @@ impl Router {
         if !grant.live.swap(false, Ordering::AcqRel) {
             return Err(RouterError::StaleEpoch);
         }
-        let epoch = ScopeEpoch(t.epoch.0 + 1);
+        // The live bit and ArcSwap identity invalidate old reads. The wire
+        // notification must identify the grant the client actually holds.
+        let epoch = t.epoch;
         let affected: Vec<_> = self
             .tracks
             .entries()
@@ -686,13 +735,6 @@ impl Router {
             .map(|(k, _)| *k)
             .collect();
         for k in affected {
-            let track = self.tracks.get_mut(k).unwrap();
-            track.epoch = epoch;
-            match &mut track.scope {
-                VoiceScope::Whisper { scope_epoch, .. }
-                | VoiceScope::EarPiece { scope_epoch, .. } => *scope_epoch = epoch,
-                VoiceScope::Public => unreachable!("public tracks never hold a private grant"),
-            }
             self.detach(k);
         }
         Ok(epoch)
@@ -777,11 +819,11 @@ impl Router {
     /// unselected layer or a track with no subscribers returns Expired.
     /// The data plane only borrows the current packed edges. ArcSwap is used
     /// by external readers, never loaded, stored or cloned on this path.
-    pub fn route(
+    pub fn route<T: ScopedEdgeTap + ?Sized>(
         &mut self,
         pkt: &IngressPacketRef<'_>,
         egress: &mut dyn EgressSink,
-        audio_taps: &mut dyn ScopedAudioTap,
+        audio_taps: &mut T,
     ) -> SendOutcome {
         let Some(t) = self.tracks.get_mut(pkt.track) else {
             return SendOutcome::PeerMissing;
@@ -796,77 +838,144 @@ impl Router {
         {
             return SendOutcome::PeerMissing;
         }
-        if pkt.scope_epoch != t.epoch
-            || *pkt.scope != t.scope
-            || pkt.arrival < t.last_private_arrival
-            || t.kind != pkt.kind
-            || t.codec != pkt.codec
-        {
+        if pkt.scope_epoch != t.epoch || t.kind != pkt.kind || t.codec != pkt.codec {
             return SendOutcome::ScopeRevoked;
         }
-        if t.scope.is_private() {
-            t.last_private_arrival = pkt.arrival;
-            if !t.valid(publisher, pkt.arrival) {
-                return SendOutcome::ScopeRevoked;
+        let private = match &t.scope {
+            VoiceScope::Public => {
+                if !matches!(pkt.scope, VoiceScope::Public) {
+                    return SendOutcome::ScopeRevoked;
+                }
+                false
             }
-        }
-        if t.kind.is_video() {
-            let Some(layer) = pkt
-                .layer
-                .or_else(|| (t.layers.len() == 1).then(|| t.layers[0].0))
-            else {
-                return SendOutcome::Expired;
+            _ => {
+                if pkt.arrival < t.last_private_arrival || *pkt.scope != t.scope {
+                    return SendOutcome::ScopeRevoked;
+                }
+                t.last_private_arrival = pkt.arrival;
+                if !t.valid(publisher, pkt.arrival) {
+                    return SendOutcome::ScopeRevoked;
+                }
+                true
+            }
+        };
+        let video = t.kind.is_video();
+        let mut layer = QualityLayer::AudioOnly;
+        let mut gate = FrameGate::default();
+        let keyframe = pkt
+            .video_meta
+            .is_some_and(|m| m.frame_start && m.is_keyframe && m.config_complete);
+        if video {
+            layer = match pkt.layer {
+                Some(layer) => layer,
+                None if t.layers.len() == 1 => t.layers[0].0,
+                None => return SendOutcome::Expired,
             };
             let Some(cache) = t.cache(layer) else {
                 return SendOutcome::Expired;
             };
-            cache.push(pkt);
+            let Some(decision) = cache.observe(pkt) else {
+                cache.pending_pli = true;
+                for edge in &t.snapshot.edges {
+                    if edge.target_layer == layer {
+                        if let Some(sub) = self
+                            .peers
+                            .get_mut(edge.downlink.peer)
+                            .and_then(|p| p.links.get_mut(edge.downlink))
+                        {
+                            sub.wait_for_keyframe();
+                        }
+                    }
+                }
+                return SendOutcome::Expired;
+            };
+            gate = decision;
         }
         let mut outcome = SendOutcome::Expired;
-        for e in &t.snapshot.edges {
-            if e.scope_epoch != t.epoch
-                || (t.kind.is_video()
-                    && (e.target_layer == QualityLayer::AudioOnly
-                        || pkt.layer.is_some_and(|q| q != e.target_layer)))
-            {
+        let mut need_pli = false;
+        for (i, e) in t.snapshot.edges.iter().enumerate() {
+            if e.target_layer != layer || e.scope_epoch != t.epoch {
                 continue;
             }
-            let Some(p) = self.peers.get(e.downlink.peer) else {
+            let Some(peer) = self.peers.get_mut(e.downlink.peer) else {
                 continue;
             };
-            let publisher = self.peers.get(pkt.publisher).unwrap();
-            if !t.authorized(e.downlink.peer, p, publisher, pkt.arrival) {
+            // permits_recipient bound immutable identities and device at subscribe.
+            // A generation change retires the edge. Only consent and time can
+            // change in place. The shared grant was checked once above.
+            let human = matches!(peer.entity, EntityKind::Human);
+            if (private && pkt.arrival > t.snapshot.edge_until[i])
+                || (!private && !human && !peer.consent)
+            {
                 if outcome != SendOutcome::Queued {
-                    outcome = SendOutcome::ScopeRevoked;
+                    outcome = SendOutcome::ScopeRevoked
                 }
                 continue;
             }
-            let tap = t.kind == MediaKind::Audio && !matches!(p.entity, EntityKind::Human);
-            let Some(s) = self
-                .peers
-                .get_mut(e.downlink.peer)
-                .and_then(|p| p.links.get_mut(e.downlink))
-            else {
+            let Some(sub) = peer.links.get_mut(e.downlink) else {
                 continue;
             };
-            if s.track != pkt.track
-                || (t.kind.is_video() && !temporal_allowed(pkt.video_meta, s.temporal))
-            {
+            if sub.track != pkt.track {
                 continue;
             }
-            let sent = if tap {
-                audio_taps.try_tap_audio(e.downlink.peer, pkt)
+            if video {
+                if sub.awaiting_keyframe && !keyframe {
+                    need_pli = true;
+                    continue;
+                }
+                if !gate.allows(sub.temporal) {
+                    continue;
+                }
+            }
+            let sent = if !video && !human {
+                audio_taps.try_tap_edge(e, pkt)
             } else {
-                egress.try_send(e, pkt, rewrite(e, s.reset))
+                egress.try_send(e, pkt, rewrite(e, sub.reset))
             };
             if sent == SendOutcome::Queued {
-                s.reset = false
+                sub.reset = false;
+                sub.awaiting_keyframe = false;
+            } else if video {
+                sub.wait_for_keyframe();
+                need_pli = true;
             }
             if outcome != SendOutcome::Queued {
                 outcome = sent
             }
         }
+        if video && (need_pli || keyframe) {
+            t.cache(layer).unwrap().pending_pli = need_pli;
+        }
         outcome
+    }
+
+    /// Drain once per driver tick, outside the zero-allocation packet loop.
+    pub fn drain_keyframe_requests(&mut self, now: Tick, effects: &mut dyn EffectSink) {
+        for (track, t) in self.tracks.entries_mut() {
+            for (layer, cache) in &mut t.layers {
+                if !cache.pending_pli {
+                    continue;
+                }
+                // A successful catch-up or unsubscribe may have removed the
+                // last waiter before the next driver tick.
+                cache.pending_pli = t.snapshot.edges.iter().any(|e| {
+                    e.target_layer == *layer
+                        && self
+                            .peers
+                            .get(e.downlink.peer)
+                            .and_then(|p| p.links.get(e.downlink))
+                            .is_some_and(|s| s.awaiting_keyframe)
+                });
+                if cache.pending_pli && cache.request_pli(now) {
+                    effects.emit(RouterEffect::RequestKeyframe {
+                        publisher: t.publisher,
+                        track: *track,
+                        layer: Some(*layer),
+                        kind: KeyframeDemand::Pli,
+                    });
+                }
+            }
+        }
     }
 
     /// Call at the ordered decoder configuration boundary, before new ingress.
@@ -876,14 +985,25 @@ impl Router {
         layer: QualityLayer,
         epoch: u64,
     ) -> Result<()> {
-        let cache = self
-            .tracks
-            .get_mut(key)
-            .and_then(|t| t.cache(layer))
-            .ok_or(RouterError::Missing)?;
+        let track = self.tracks.get_mut(key).ok_or(RouterError::Missing)?;
+        let cache = track.cache(layer).ok_or(RouterError::InvalidMedia)?;
         if !cache.configure(epoch) {
             return Err(RouterError::StaleEpoch);
         }
+        let mut active = false;
+        for edge in &track.snapshot.edges {
+            if edge.target_layer == layer {
+                if let Some(sub) = self
+                    .peers
+                    .get_mut(edge.downlink.peer)
+                    .and_then(|p| p.links.get_mut(edge.downlink))
+                {
+                    sub.wait_for_keyframe();
+                    active = true;
+                }
+            }
+        }
+        track.cache(layer).unwrap().pending_pli = active;
         Ok(())
     }
     pub fn request_keyframe(
@@ -936,9 +1056,11 @@ impl Router {
         let mut count = 0;
         let mut bytes = 0;
         let mut failed = false;
-        if let Some(packets) = t.cache(layer).unwrap().replay(now, budget) {
+        let cache = t.cache(layer).unwrap();
+        let config_epoch = cache.config_epoch;
+        if let Some(packets) = cache.replay(now, budget) {
             for c in packets {
-                if !temporal_allowed(Some(c.meta), s.temporal) {
+                if !c.gate.allows(s.temporal) {
                     continue;
                 }
                 let pkt = IngressPacketRef {
@@ -955,7 +1077,8 @@ impl Router {
                     payload: c.payload(),
                     arrival: c.arrival,
                 };
-                if sink.schedule(
+                if sink.stage(
+                    config_epoch,
                     now.saturating_add_us(budget.offset(bytes)),
                     &edge,
                     &pkt,
@@ -968,23 +1091,47 @@ impl Router {
                 count += 1;
                 bytes += pkt.payload.len();
             }
-            s.reset = failed;
         }
-        if failed || count == 0 {
+        if failed || count == 0 || sink.commit() != SendOutcome::Queued {
+            if failed || count != 0 {
+                sink.abort();
+            }
+            s.wait_for_keyframe();
             self.request_keyframe(key, layer, now, effects)?;
+            return Ok(0);
         }
+        s.reset = false;
+        s.awaiting_keyframe = false;
         Ok(count)
     }
 }
 
+/// A queue must retain the edge (including subscription generation) alongside
+/// the packet and call Router::tap_valid at consumption time.
+pub trait ScopedEdgeTap {
+    fn try_tap_edge(&mut self, edge: &ForwardEdge, packet: &IngressPacketRef<'_>) -> SendOutcome;
+}
+
+/// Compatibility adapter for synchronous, non-queueing protocol sinks.
+impl<T: ScopedAudioTap + ?Sized> ScopedEdgeTap for T {
+    fn try_tap_edge(&mut self, edge: &ForwardEdge, packet: &IngressPacketRef<'_>) -> SendOutcome {
+        self.try_tap_audio(edge.downlink.peer, packet)
+    }
+}
+
+/// A transaction starts on the first stage. Nothing may become visible until
+/// commit succeeds atomically. Abort discards all staged packets on any refusal.
 pub trait ReplaySink {
-    fn schedule(
+    fn stage(
         &mut self,
+        config_epoch: u64,
         deadline: Tick,
         edge: &ForwardEdge,
         packet: &IngressPacketRef<'_>,
         rewrite: PacketRewrite,
     ) -> SendOutcome;
+    fn commit(&mut self) -> SendOutcome;
+    fn abort(&mut self);
 }
 
 fn rewrite(e: &ForwardEdge, reset_seq_anchor: bool) -> PacketRewrite {

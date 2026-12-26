@@ -26,6 +26,10 @@ struct Log {
     peers: Vec<PeerKey>,
     rewrites: Vec<PacketRewrite>,
     replay: Vec<(Tick, u64)>,
+    staged: Vec<(Tick, u64, PacketRewrite, u64)>,
+    configs: Vec<u64>,
+    reject_at: Option<usize>,
+    aborted: bool,
 }
 impl EgressSink for Log {
     fn try_send(
@@ -46,8 +50,9 @@ impl ScopedAudioTap for Log {
     }
 }
 impl ReplaySink for Log {
-    fn schedule(
+    fn stage(
         &mut self,
+        epoch: u64,
         at: Tick,
         _: &ForwardEdge,
         p: &IngressPacketRef<'_>,
@@ -55,8 +60,22 @@ impl ReplaySink for Log {
     ) -> SendOutcome {
         assert_eq!(p.payload, &[1, 2, 3]);
         assert_eq!(p.scope, &VoiceScope::Public);
-        self.replay.push((at, p.header.seq_no));
-        self.rewrites.push(r);
+        if self.reject_at == Some(self.staged.len() + 1) {
+            return SendOutcome::QueueFull;
+        }
+        self.staged.push((at, p.header.seq_no, r, epoch));
+        SendOutcome::Queued
+    }
+    fn abort(&mut self) {
+        self.staged.clear();
+        self.aborted = true;
+    }
+    fn commit(&mut self) -> SendOutcome {
+        for (at, seq, r, epoch) in self.staged.drain(..) {
+            self.replay.push((at, seq));
+            self.rewrites.push(r);
+            self.configs.push(epoch);
+        }
         SendOutcome::Queued
     }
 }
@@ -80,6 +99,9 @@ fn companion(owner: &str, agent: &str) -> EntityKind {
     }
 }
 fn grant(mid: &str, epoch: u64) -> VerifiedWhisperGrant {
+    targeted(mid, epoch, vec!["bot".into()])
+}
+fn targeted(mid: &str, epoch: u64, target_agent_ids: Vec<String>) -> VerifiedWhisperGrant {
     let signer = WhisperGrantSigner::new(b"fixture");
     let signed = signer
         .issue(&WhisperGrantClaims {
@@ -88,7 +110,7 @@ fn grant(mid: &str, epoch: u64) -> VerifiedWhisperGrant {
             owner_peer_id: "alice".into(),
             dedicated_mid: mid.into(),
             scope_epoch: ScopeEpoch(epoch),
-            target_agent_ids: vec!["bot".into()],
+            target_agent_ids,
             issued_at_us: 0,
             expires_at_us: 7000,
         })
@@ -473,7 +495,7 @@ fn revoke_invalidates_both_directions_and_held_snapshots() {
     let whisper = f.r.scope(w).unwrap().0.clone();
     let ear = f.r.scope(e).unwrap().0.clone();
     let packets = [f.packet(w, &whisper), f.packet(e, &ear)];
-    assert_eq!(f.r.revoke_whisper_scope(w), Ok(ScopeEpoch(2)));
+    assert_eq!(f.r.revoke_whisper_scope(w), Ok(ScopeEpoch(1)));
     assert!(f.r.unsubscribe(link, &mut f.fx).is_err());
     for i in 0..2 {
         assert!(!readers[i].is_current(&old[i], Tick::ZERO));
@@ -661,6 +683,7 @@ fn hundred_cache_misses_coalesce_by_layer_and_track() {
 fn temporal_filter_drops_only_explicit_discardable_enhancements() {
     let mut f = Fixture::new();
     let (t, _) = f.video();
+    f.route(&f.frame(t, 0, true));
     let mut p = f.frame(t, 1, false);
     for (layer, discardable, expected) in [
         (Some(TemporalLayer::Tl2), true, SendOutcome::Expired),
@@ -668,6 +691,8 @@ fn temporal_filter_drops_only_explicit_discardable_enhancements() {
         (Some(TemporalLayer::Tl1), true, SendOutcome::Queued),
         (None, true, SendOutcome::Queued),
     ] {
+        p.header.seq_no += 1;
+        p.header.rtp_timestamp += 1;
         let meta = p.video_meta.as_mut().unwrap();
         meta.temporal_layer = layer;
         meta.discardable = discardable;
@@ -687,6 +712,13 @@ fn opaque_h264_passes_without_temporal_guessing() {
         layer: None,
         ..f.frame(t, 1, false)
     };
+    assert_eq!(f.route(&p), SendOutcome::Expired);
+    let key = IngressPacketRef {
+        codec: CodecKind::H264,
+        layer: None,
+        ..f.frame(t, 0, true)
+    };
+    assert_eq!(f.route(&key), SendOutcome::Queued);
     assert_eq!(f.route(&p), SendOutcome::Queued)
 }
 #[test]
@@ -805,7 +837,7 @@ fn shard_drop_and_lease_expiry_invalidate_cross_shard_reads() {
     let reader = f.r.reader(w).unwrap();
     let snapshot = reader.load();
     assert!(reader.is_current(&snapshot, Tick(1)));
-    assert!(!reader.is_current(&snapshot, Tick(5001)));
+    assert!(!snapshot.edge_is_live(0, Tick(5001)));
     drop(f);
     assert!(!reader.is_current(&snapshot, Tick(1)));
     assert!(reader.load().edges.is_empty());
@@ -827,27 +859,16 @@ fn stale_downlink_after_reuse_cannot_receive_a_cached_gop() {
     assert_eq!(f.replay(replacement, 3, BURST), 1);
 }
 
-struct FullQueue;
-impl ReplaySink for FullQueue {
-    fn schedule(
-        &mut self,
-        _: Tick,
-        _: &ForwardEdge,
-        _: &IngressPacketRef<'_>,
-        _: PacketRewrite,
-    ) -> SendOutcome {
-        SendOutcome::QueueFull
-    }
-}
 #[test]
 fn queue_refusal_requests_one_keyframe_and_resets_rewrite() {
     let mut f = Fixture::new();
     let (t, link) = f.video();
     f.route(&f.frame(t, 1, true));
     f.fx.clear();
+    f.out.reject_at = Some(1);
     for _ in 0..2 {
         assert_eq!(
-            f.r.catch_up(link, Tick(2), BURST, &mut FullQueue, &mut f.fx),
+            f.r.catch_up(link, Tick(2), BURST, &mut f.out, &mut f.fx),
             Ok(0)
         );
     }
@@ -877,4 +898,220 @@ fn queued_deliveries_require_a_live_lease_and_current_downlink() {
     assert!(f.r.downlink_valid(e, &reply, Tick(6)));
     f.r.revoke_whisper_scope(w).unwrap();
     assert!(!f.r.downlink_valid(e, &reply, Tick(7)));
+}
+
+#[test]
+fn revocation_echoes_wire_epoch_and_late_revoke_does_not_kill_successor() {
+    let mut f = Fixture::new();
+    let first = f.whisper();
+    assert_eq!(f.r.revoke_whisper_scope(first), Ok(ScopeEpoch(1)));
+    f.r.unpublish(first).unwrap();
+    for old in [0, 1] {
+        assert_eq!(
+            f.r.publish_whisper(f.owner, "w", CodecKind::Opus, &grant("w", old), Tick(1)),
+            Err(RouterError::StaleEpoch)
+        );
+    }
+    let next = grant("w", 2);
+    let key =
+        f.r.publish_whisper(f.owner, "w", CodecKind::Opus, &next, Tick::ZERO)
+            .unwrap();
+    assert_eq!(key.slot, first.slot);
+    f.subscribe(key, f.agent).unwrap();
+    assert_eq!(
+        f.r.revoke_whisper_scope(first),
+        Err(RouterError::StaleEpoch)
+    );
+    let scope = next.to_voice_scope();
+    assert_eq!(f.route(&f.packet(key, &scope)), SendOutcome::Queued);
+    assert_eq!(f.taps.peers, [f.agent]);
+}
+
+#[derive(Default)]
+struct AsyncTap(Vec<ForwardEdge>);
+impl ScopedEdgeTap for AsyncTap {
+    fn try_tap_edge(&mut self, e: &ForwardEdge, _: &IngressPacketRef<'_>) -> SendOutcome {
+        self.0.push(*e);
+        SendOutcome::Queued
+    }
+}
+#[test]
+fn queued_tap_rechecks_lease_at_dequeue() {
+    let mut f = Fixture::new();
+    let w = f.whisper();
+    f.subscribe(w, f.agent).unwrap();
+    let mut q = AsyncTap::default();
+    let scope = grant("w", 1).to_voice_scope();
+    let p = f.packet(w, &scope);
+    f.r.route(&p, &mut f.out, &mut q);
+    assert!(f.r.tap_valid(&q.0[0], Tick(5000)));
+    assert!(!f.r.tap_valid(&q.0[0], Tick(5001)));
+    assert!(!f.r.tap_valid(&q.0[0], Tick(7001)));
+}
+#[test]
+fn consent_regrant_cannot_revive_a_queued_observer_packet() {
+    let mut f = Fixture::new();
+    let a = f.audio();
+    let mut q = AsyncTap::default();
+    let p = f.packet(a, &VoiceScope::Public);
+    for _ in 0..2 {
+        f.r.set_consent(f.tap, true, &mut f.fx).unwrap();
+        f.subscribe(a, f.tap).unwrap();
+        f.r.route(&p, &mut f.out, &mut q);
+        assert!(f.r.tap_valid(q.0.last().unwrap(), Tick(2)));
+        assert_eq!(f.r.tap_valid(&q.0[0], Tick(2)), q.0.len() == 1);
+        f.r.set_consent(f.tap, false, &mut f.fx).unwrap();
+        assert!(!f.r.tap_valid(q.0.last().unwrap(), Tick(3)));
+    }
+    assert_ne!(q.0[0].downlink.epoch, q.0[1].downlink.epoch);
+}
+
+#[test]
+fn one_expired_edge_leaves_the_other_companion_live() {
+    let mut f = Fixture::new();
+    let second =
+        f.r.add_peer(
+            f.room,
+            "long",
+            None,
+            EntityKind::CompanionAgent {
+                agent_id: "second".into(),
+                owner_peer_id: "alice".into(),
+                lease_expires_at: Tick(6999),
+            },
+        )
+        .unwrap();
+    let g = targeted("w", 1, vec!["bot".into(), "second".into()]);
+    let w =
+        f.r.publish_whisper(f.owner, "w", CodecKind::Opus, &g, Tick::ZERO)
+            .unwrap();
+    f.subscribe(w, f.agent).unwrap();
+    f.subscribe(w, second).unwrap();
+    let reader = f.r.reader(w).unwrap();
+    let snapshot = reader.load_guard();
+    let now = Tick(6000);
+    assert!(reader.is_current(&snapshot, now));
+    assert!(!snapshot.edge_is_live(0, now));
+    assert!(snapshot.edge_is_live(1, now));
+    assert!(!snapshot.edge_is_live(2, now));
+    let scope = g.to_voice_scope();
+    let mut p = f.packet(w, &scope);
+    p.arrival = now;
+    assert_eq!(f.route(&p), SendOutcome::Queued);
+    assert_eq!(f.taps.peers, [second]);
+    f.r.revoke_whisper_scope(w).unwrap();
+    assert!(!reader.is_current(&snapshot, now));
+    assert!(!snapshot.edge_is_live(1, now));
+}
+
+fn fragments(f: &Fixture, t: TrackKey, seq: u64, key: bool) -> [IngressPacketRef<'static>; 2] {
+    let mut first = f.frame(t, seq, key);
+    first.video_meta.as_mut().unwrap().frame_end = false;
+    let mut last = f.frame(t, seq + 1, false);
+    last.header.rtp_timestamp = first.header.rtp_timestamp;
+    last.video_meta.as_mut().unwrap().frame_start = false;
+    [first, last]
+}
+#[test]
+fn refusal_on_second_fragment_aborts_entire_replay_and_requests_pli() {
+    let mut f = Fixture::new();
+    let (t, l) = f.video();
+    for p in fragments(&f, t, 1, true) {
+        f.route(&p);
+    }
+    f.fx.clear();
+    f.out.reject_at = Some(2);
+    assert_eq!(f.replay(l, 3, BURST), 0);
+    assert!(f.out.aborted);
+    assert!(f.out.staged.is_empty() && f.out.replay.is_empty());
+    assert!(matches!(
+        f.fx.as_slice(),
+        [RouterEffect::RequestKeyframe { .. }]
+    ));
+    assert_eq!(f.route(&f.frame(t, 3, false)), SendOutcome::Expired);
+    f.out.reject_at = None;
+    assert_eq!(f.replay(l, 4, BURST), 3);
+    assert_eq!(f.route(&f.frame(t, 4, false)), SendOutcome::Queued);
+}
+#[test]
+fn initial_join_and_layer_switch_wait_for_decodable_keyframes() {
+    let mut f = Fixture::new();
+    let (t, link) = f.video();
+    f.fx.clear();
+    for n in 1..=3 {
+        let mut p = f.frame(t, n, n == 3);
+        p.video_meta.as_mut().unwrap().config_complete = false;
+        assert_eq!(f.route(&p), SendOutcome::Expired);
+        f.r.drain_keyframe_requests(Tick(n), &mut f.fx);
+    }
+    assert!(matches!(
+        f.fx.as_slice(),
+        [RouterEffect::RequestKeyframe { .. }]
+    ));
+    assert_eq!(f.route(&f.frame(t, 4, true)), SendOutcome::Queued);
+    f.r.update_bandwidth(link, Tick(5), JAM, &mut f.fx).unwrap();
+    for key in [false, true] {
+        let mut p = f.frame(t, 6 + u64::from(key), key);
+        p.layer = Some(Medium);
+        assert_eq!(
+            f.route(&p),
+            if key {
+                SendOutcome::Queued
+            } else {
+                SendOutcome::Expired
+            }
+        );
+    }
+    assert_eq!(f.out.rewrites.len(), 2);
+    assert!(f.out.rewrites.iter().all(|r| r.reset_seq_anchor));
+}
+#[test]
+fn scheduled_replay_is_bound_to_layer_and_configuration_epoch() {
+    let mut f = Fixture::new();
+    let (t, l) = f.video();
+    f.r.configure_layer(t, High, 7).unwrap();
+    f.route(&f.frame(t, 1, true));
+    assert_eq!(f.replay(l, 2, BURST), 1);
+    assert_eq!(f.out.configs, [7]);
+    assert!(f.r.replay_valid(l, High, 7, Tick(3)));
+    assert!(!f.r.replay_valid(l, Low, 7, Tick(3)));
+    f.r.configure_layer(t, Medium, 1).unwrap();
+    assert!(f.r.replay_valid(l, High, 7, Tick(3)));
+    f.r.configure_layer(t, High, 8).unwrap();
+    assert!(!f.r.replay_valid(l, High, 7, Tick(3)));
+    assert_eq!(f.route(&f.frame(t, 3, false)), SendOutcome::Expired);
+    assert_eq!(f.route(&f.frame(t, 4, true)), SendOutcome::Queued);
+    assert!(f.out.rewrites.last().unwrap().reset_seq_anchor);
+    assert_eq!(f.replay(l, 5, BURST), 1);
+    assert!(f.r.replay_valid(l, High, 8, Tick(6)));
+    f.r.unsubscribe(l, &mut f.fx).unwrap();
+    assert!(!f.r.replay_valid(l, High, 8, Tick(7)));
+}
+#[test]
+fn missing_tail_tid_inherits_drop_in_live_and_replayed_frames() {
+    let mut f = Fixture::new();
+    let (t, l) = f.video();
+    f.route(&f.frame(t, 1, true));
+    let [mut first, tail] = fragments(&f, t, 2, false);
+    let meta = first.video_meta.as_mut().unwrap();
+    meta.discardable = true;
+    meta.temporal_layer = Some(TemporalLayer::Tl2);
+    assert_eq!(f.route(&first), SendOutcome::Expired);
+    assert_eq!(f.route(&tail), SendOutcome::Expired);
+    assert_eq!(f.route(&f.frame(t, 4, false)), SendOutcome::Queued);
+    assert_eq!(f.replay(l, 5, BURST), 2);
+    assert_eq!(f.out.replay, [(Tick(5), 1), (Tick(5), 4)]);
+}
+#[test]
+fn contradictory_frame_tid_invalidates_cached_gop_and_gates_deltas() {
+    let mut f = Fixture::new();
+    let (t, l) = f.video();
+    f.route(&f.frame(t, 1, true));
+    let [mut first, mut tail] = fragments(&f, t, 2, false);
+    first.video_meta.as_mut().unwrap().temporal_layer = Some(TemporalLayer::Tl1);
+    tail.video_meta.as_mut().unwrap().temporal_layer = Some(TemporalLayer::Tl2);
+    assert_eq!(f.route(&first), SendOutcome::Queued);
+    assert_eq!(f.route(&tail), SendOutcome::Expired);
+    assert_eq!(f.route(&f.frame(t, 4, false)), SendOutcome::Expired);
+    assert_eq!(f.replay(l, 5, BURST), 0);
 }

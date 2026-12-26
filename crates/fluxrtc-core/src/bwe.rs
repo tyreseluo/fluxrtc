@@ -67,7 +67,54 @@ impl LayerController {
     }
 }
 
-/// Only explicit, independently discardable enhancement packets may be dropped.
+/// The first fragment decides the minimum receiver tier for the whole frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FrameGate(Option<TemporalLayer>);
+
+impl FrameGate {
+    fn from_meta(meta: Option<VideoFrameMeta>) -> Self {
+        Self(
+            meta.filter(|m| m.discardable && !m.is_keyframe)
+                .and_then(|m| m.temporal_layer),
+        )
+    }
+
+    pub(crate) fn allows(self, ceiling: TemporalLayer) -> bool {
+        self.0.is_none_or(|layer| layer <= ceiling)
+    }
+}
+
 pub fn temporal_allowed(meta: Option<VideoFrameMeta>, ceiling: TemporalLayer) -> bool {
-    !matches!(meta,Some(m) if m.discardable && !m.is_keyframe && m.temporal_layer.is_some_and(|layer|layer>ceiling))
+    FrameGate::from_meta(meta).allows(ceiling)
+}
+
+/// One ordered RTP stream per encoding. Reject orphaned continuations and
+/// conflicting TIDs, including all remaining fragments of a conflicted frame.
+pub(crate) struct FrameLatch {
+    id: (u32, u32),
+    tag: Option<TemporalLayer>,
+    gate: Option<FrameGate>,
+}
+impl FrameLatch {
+    pub(crate) fn observe(
+        current: &mut Option<Self>,
+        id: (u32, u32),
+        meta: Option<VideoFrameMeta>,
+    ) -> Option<FrameGate> {
+        let tag = meta.and_then(|m| m.temporal_layer);
+        if let Some(frame) = current.as_mut().filter(|f| f.id == id) {
+            if let Some(tid) = tag {
+                if *frame.tag.get_or_insert(tid) != tid {
+                    frame.gate = None;
+                }
+            }
+            return frame.gate;
+        }
+        if meta.is_some_and(|m| !m.frame_start) {
+            return None;
+        }
+        let gate = Some(FrameGate::from_meta(meta));
+        *current = Some(Self { id, tag, gate });
+        gate
+    }
 }

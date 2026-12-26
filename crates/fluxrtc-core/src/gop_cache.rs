@@ -1,6 +1,6 @@
 //! One preallocated rolling GOP per public video layer. Never expose a partial frame.
+use crate::bwe::{FrameGate, FrameLatch};
 use fluxrtc_proto::{IngressPacketRef, RtpHeaderMeta, Tick, VideoFrameMeta};
-use std::collections::VecDeque;
 
 pub const MAX_PACKET_BYTES: usize = 1500;
 pub const PLI_COOLDOWN_US: u64 = 300_000;
@@ -19,7 +19,9 @@ impl Default for CacheLimits {
     }
 }
 
-pub struct CachedPacket {
+#[derive(Clone)]
+pub(crate) struct CachedPacket {
+    pub gate: FrameGate,
     pub header: RtpHeaderMeta,
     pub meta: VideoFrameMeta,
     pub arrival: Tick,
@@ -58,17 +60,34 @@ impl ReplayBudget {
 }
 
 pub(crate) struct GopCache {
-    packets: VecDeque<CachedPacket>,
+    slots: Box<[CachedPacket]>,
+    used: usize,
+    frame: Option<FrameLatch>,
+    pub(crate) pending_pli: bool,
     bytes: usize,
     limits: CacheLimits,
-    config_epoch: u64,
+    pub(crate) config_epoch: u64,
     last_pli: Option<Tick>,
 }
 
 impl GopCache {
     pub(crate) fn new(limits: CacheLimits) -> Self {
         Self {
-            packets: VecDeque::with_capacity(limits.packets),
+            slots: vec![
+                CachedPacket {
+                    gate: FrameGate::default(),
+                    header: RtpHeaderMeta::default(),
+                    meta: VideoFrameMeta::default(),
+                    arrival: Tick::ZERO,
+                    bytes: [0; MAX_PACKET_BYTES],
+                    len: 0
+                };
+                limits.packets
+            ]
+            .into_boxed_slice(),
+            used: 0,
+            frame: None,
+            pending_pli: false,
             bytes: 0,
             limits,
             config_epoch: 0,
@@ -76,7 +95,7 @@ impl GopCache {
         }
     }
     pub(crate) fn invalidate(&mut self) {
-        self.packets.clear();
+        self.used = 0;
         self.bytes = 0;
     }
     pub(crate) fn configure(&mut self, epoch: u64) -> bool {
@@ -84,6 +103,7 @@ impl GopCache {
             return false;
         }
         self.invalidate();
+        self.frame = None;
         self.config_epoch = epoch;
         true
     }
@@ -94,19 +114,29 @@ impl GopCache {
         {
             return false;
         }
+        self.pending_pli = false;
         self.last_pli = Some(now);
         true
     }
     fn expire(&mut self, now: Tick) {
-        if self
-            .packets
-            .front()
+        if self.slots[..self.used]
+            .first()
             .is_some_and(|first| now.saturating_sub_us(first.arrival) > self.limits.max_age_us)
         {
             self.invalidate();
         }
     }
-    pub(crate) fn push(&mut self, p: &IngressPacketRef<'_>) {
+    pub(crate) fn observe(&mut self, p: &IngressPacketRef<'_>) -> Option<FrameGate> {
+        let id = (p.header.ssrc, p.header.rtp_timestamp);
+        let Some(gate) = FrameLatch::observe(&mut self.frame, id, p.video_meta) else {
+            self.invalidate();
+            return None;
+        };
+        self.push(p, gate);
+        Some(gate)
+    }
+
+    fn push(&mut self, p: &IngressPacketRef<'_>, gate: FrameGate) {
         self.expire(p.arrival);
         let Some(meta) = p.video_meta else {
             self.invalidate();
@@ -118,7 +148,7 @@ impl GopCache {
                 return;
             }
         } else {
-            let Some(prev) = self.packets.back() else {
+            let Some(prev) = self.slots[..self.used].last() else {
                 return;
             };
             if prev.header.seq_no.checked_add(1) != Some(p.header.seq_no)
@@ -132,22 +162,21 @@ impl GopCache {
             }
         }
         // Losing the head would lose the decoder's keyframe. Drop the entire GOP.
-        if self.packets.len() >= self.limits.packets
+        if self.used >= self.limits.packets
             || p.payload.is_empty()
             || p.payload.len() > MAX_PACKET_BYTES
         {
             self.invalidate();
             return;
         }
-        let mut packet = CachedPacket {
-            header: p.header,
-            meta,
-            arrival: p.arrival,
-            bytes: [0; MAX_PACKET_BYTES],
-            len: p.payload.len(),
-        };
-        packet.bytes[..p.payload.len()].copy_from_slice(p.payload);
-        self.packets.push_back(packet);
+        let packet = &mut self.slots[self.used];
+        packet.header = p.header;
+        packet.meta = meta;
+        packet.arrival = p.arrival;
+        packet.gate = gate;
+        packet.len = p.payload.len();
+        packet.bytes[..packet.len].copy_from_slice(p.payload);
+        self.used += 1;
         self.bytes += p.payload.len();
     }
 
@@ -157,17 +186,17 @@ impl GopCache {
         budget: ReplayBudget,
     ) -> Option<impl Iterator<Item = &CachedPacket>> {
         self.expire(now);
-        let last = self.packets.back()?;
+        let last = self.slots[..self.used].last()?;
         let duration = budget.offset(self.bytes);
         if !last.meta.frame_end
             || last.arrival > now
             || self.bytes > budget.max_bytes
-            || self.packets.len() > budget.max_packets
+            || self.used > budget.max_packets
             || duration > budget.max_duration_us
             || now.0.checked_add(duration).is_none()
         {
             return None;
         }
-        Some(self.packets.iter())
+        Some(self.slots[..self.used].iter())
     }
 }

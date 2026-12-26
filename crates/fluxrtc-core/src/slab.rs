@@ -95,17 +95,20 @@ impl<K: SlabKey, T> DenseSlab<K, T> {
         Some(key)
     }
 
+    #[inline]
     fn position(&self, key: K) -> Option<usize> {
-        let index = self.slots.get(key.slot())?.index;
-        // Full equality checks the owner generation as well as the slot generation.
-        (self.dense.get(index)?.0 == key).then_some(index)
+        let i = self.slots.get(key.slot())?.index;
+        (self.dense.get(i)?.0 == key).then_some(i)
     }
+    #[inline]
     pub fn get(&self, key: K) -> Option<&T> {
-        Some(&self.dense[self.position(key)?].1)
+        let (stored, value) = self.dense.get(self.slots.get(key.slot())?.index)?;
+        (*stored == key).then_some(value)
     }
+    #[inline]
     pub fn get_mut(&mut self, key: K) -> Option<&mut T> {
-        let i = self.position(key)?;
-        Some(&mut self.dense[i].1)
+        let (stored, value) = self.dense.get_mut(self.slots.get(key.slot())?.index)?;
+        (*stored == key).then_some(value)
     }
     pub fn remove(&mut self, key: K) -> Option<T> {
         let i = self.position(key)?;
@@ -123,6 +126,10 @@ impl<K: SlabKey, T> DenseSlab<K, T> {
         }
         Some(value)
     }
+    pub(crate) fn entries_mut(&mut self) -> impl Iterator<Item = (&K, &mut T)> {
+        self.dense.iter_mut().map(|(key, value)| (&*key, value))
+    }
+
     pub fn entries(&self) -> &[(K, T)] {
         &self.dense
     }

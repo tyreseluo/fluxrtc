@@ -16,16 +16,27 @@ from an untrusted RTP sender.
    `publish_whisper` and derive any return track with `publish_earpiece`.
    The grant binds the currently registered companion generations. Replacing
    a companion requires a fresh grant. Revoke, then unpublish the old track
-   before reusing its private MID with a higher grant epoch.
+   before reusing its private MID with a higher grant epoch. Send the epoch
+   returned by `revoke_whisper_scope` in the revocation notice.
 3. Subscribe with the negotiated payload type, SSRC and spatial and temporal
    ceilings. Pass a borrowed packet to `Router::route`. The ingress adapter
    must preserve the track, MID mapping, scope and epoch captured at ingress.
-   Agent audio uses scoped taps. Private audio never enters the GOP cache.
+   Use `ScopedEdgeTap` for asynchronous queues. Keep the original edge and
+   call `tap_valid` at dequeue with the current time. The `ScopedAudioTap`
+   adapter only supports synchronous processing. Private audio never enters
+   the GOP cache.
 4. Feed bandwidth samples per downlink. Apply the transport's decoder
    configuration epoch via `configure_layer` before feeding the new stream.
    Use `catch_up` on join or after changing layers. The replay sink receives
-   absolute send deadlines. It owns queue admission and ordering with live traffic.
-5. Recheck `EdgeReader::is_current` on cross-shard dispatch. Revalidate queued
+   absolute send deadlines and the configuration epoch. Stage an entire batch
+   privately, publish on atomic commit and discard all staged data on abort.
+   Check `replay_valid` with the original link, layer and configuration epoch
+   at dispatch. Keep replay ordered before live traffic. Run
+   `drain_keyframe_requests` each tick to emit coalesced requests for live
+   subscriptions waiting for a configured keyframe.
+5. For short batches use `EdgeReader::load_guard` and drop the guard before
+   yielding. Check both `EdgeReader::is_current` and the individual snapshot
+   `edge_is_live` on cross-shard dispatch. Revalidate queued
    deliveries with `Router::downlink_valid` before release. Old snapshots are
    immutable and holding one does not extend the grant or lease.
 

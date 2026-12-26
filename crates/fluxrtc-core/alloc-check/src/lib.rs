@@ -2,25 +2,34 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use fluxrtc_core::{fluxrtc_proto::*, Router, SubscriptionOptions};
+use fluxrtc_core::{fluxrtc_proto::*, Router, ScopedEdgeTap, SubscriptionOptions};
 
-#[derive(Default)]
-struct Counter(usize);
-impl EgressSink for Counter {
-    fn try_send(
-        &mut self,
-        _: &ForwardEdge,
-        _: &IngressPacketRef<'_>,
-        _: PacketRewrite,
-    ) -> SendOutcome {
-        self.0 += 1;
+use std::collections::VecDeque;
+
+struct Queue(VecDeque<(ForwardEdge, TrackKey, [u8; 128])>);
+impl Queue {
+    fn push(&mut self, e: &ForwardEdge, p: &IngressPacketRef<'_>) -> SendOutcome {
+        if self.0.len() == self.0.capacity() {
+            return SendOutcome::QueueFull;
+        }
+        self.0
+            .push_back((*e, p.track, p.payload.try_into().unwrap()));
         SendOutcome::Queued
     }
 }
-impl ScopedAudioTap for Counter {
-    fn try_tap_audio(&mut self, _: PeerKey, _: &IngressPacketRef<'_>) -> SendOutcome {
-        self.0 += 1;
-        SendOutcome::Queued
+impl EgressSink for Queue {
+    fn try_send(
+        &mut self,
+        e: &ForwardEdge,
+        p: &IngressPacketRef<'_>,
+        _: PacketRewrite,
+    ) -> SendOutcome {
+        self.push(e, p)
+    }
+}
+impl ScopedEdgeTap for Queue {
+    fn try_tap_edge(&mut self, e: &ForwardEdge, p: &IngressPacketRef<'_>) -> SendOutcome {
+        self.push(e, p)
     }
 }
 
@@ -30,9 +39,6 @@ fn zero_heap_allocations_including_cache_rollovers_and_private_taps() {
     let room = router.create_room("room", RoomEpoch(1)).unwrap();
     let publisher = router
         .add_peer(room, "owner", None, EntityKind::Human)
-        .unwrap();
-    let peer = router
-        .add_peer(room, "peer", None, EntityKind::Human)
         .unwrap();
     let agent = router
         .add_peer(
@@ -78,7 +84,18 @@ fn zero_heap_allocations_including_cache_rollovers_and_private_taps() {
             &[QualityLayer::High],
         )
         .unwrap();
-    for (track, target) in [(audio, peer), (video, peer), (whisper, agent)] {
+    let ear = router
+        .publish_earpiece(whisper, agent, "ear", CodecKind::Opus, None, Tick::ZERO)
+        .unwrap();
+    let ear_scope = router.scope(ear).unwrap().0.clone();
+    let mut targets = vec![(whisper, agent), (ear, publisher)];
+    for i in 0..32 {
+        let peer = router
+            .add_peer(room, &format!("peer-{i}"), None, EntityKind::Human)
+            .unwrap();
+        targets.extend([(audio, peer), (video, peer)]);
+    }
+    for (track, target) in targets {
         router
             .subscribe(
                 track,
@@ -94,10 +111,12 @@ fn zero_heap_allocations_including_cache_rollovers_and_private_taps() {
             )
             .unwrap();
     }
-    let mut out = Counter::default();
-    let mut taps = Counter::default();
+    let mut out = Queue(VecDeque::with_capacity(65));
+    let mut taps = Queue(VecDeque::with_capacity(1));
+    let mut sent = 0;
+    let mut tapped = 0;
     let info = allocation_counter::measure(|| {
-        for seq_no in 0..10000 {
+        for seq_no in 0..12500 {
             let audio = IngressPacketRef {
                 room,
                 publisher,
@@ -109,6 +128,7 @@ fn zero_heap_allocations_including_cache_rollovers_and_private_taps() {
                 scope_epoch: ScopeEpoch(0),
                 header: RtpHeaderMeta {
                     seq_no,
+                    rtp_timestamp: seq_no as u32,
                     ..Default::default()
                 },
                 video_meta: None,
@@ -135,12 +155,31 @@ fn zero_heap_allocations_including_cache_rollovers_and_private_taps() {
                 scope_epoch: ScopeEpoch(1),
                 ..audio
             };
-            for packet in [audio, video, private] {
-                router.route(&packet, &mut out, &mut taps);
+            let reply = IngressPacketRef {
+                publisher: agent,
+                track: ear,
+                scope: &ear_scope,
+                ..private
+            };
+            for packet in [audio, video, private, reply] {
+                assert_eq!(
+                    router.route(&packet, &mut out, &mut taps),
+                    SendOutcome::Queued
+                );
+            }
+            while let Some((edge, track, payload)) = out.0.pop_front() {
+                assert!(router.downlink_valid(track, &edge, Tick(seq_no)));
+                assert_eq!(payload, [7; 128]);
+                sent += 1;
+            }
+            while let Some((edge, _, payload)) = taps.0.pop_front() {
+                assert!(router.tap_valid(&edge, Tick(seq_no)));
+                assert_eq!(payload, [7; 128]);
+                tapped += 1;
             }
         }
     });
-    assert_eq!((out.0, taps.0), (20000, 10000));
+    assert_eq!((sent, tapped), (12500 * 65, 12500));
     assert_eq!(info.count_total, 0);
     assert_eq!(info.bytes_total, 0);
 }
