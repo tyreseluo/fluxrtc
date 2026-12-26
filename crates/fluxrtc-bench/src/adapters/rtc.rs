@@ -53,7 +53,53 @@ impl Reference {
     }
 }
 
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.
+}
+struct Timing {
+    start: Instant,
+    sdp: f64,
+    ice: Option<f64>,
+    dtls_tx: Option<f64>,
+    dtls_rx: Option<f64>,
+    connected: Option<f64>,
+    first: Option<f64>,
+    hellos: u32,
+}
+impl Timing {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            sdp: 0.,
+            ice: None,
+            dtls_tx: None,
+            dtls_rx: None,
+            connected: None,
+            first: None,
+            hellos: 0,
+        }
+    }
+    fn observe(&mut self, data: &[u8], outgoing: bool) {
+        // DTLS handshake records. Count ClientHello sends, including retries.
+        if self.connected.is_some() || data.len() < 14 || data[0] != 22 || data[1] != 0xfe {
+            return;
+        }
+        if outgoing {
+            self.dtls_tx.get_or_insert_with(|| ms(self.start));
+            if data[3..5] == [0, 0] && data[13] == 1 {
+                self.hellos += 1;
+            }
+        } else {
+            self.dtls_rx.get_or_insert_with(|| ms(self.start));
+        }
+    }
+    fn snapshot(&self) -> Value {
+        json!({"sdp_ms":self.sdp,"ice_ms":self.ice,"first_dtls_tx_ms":self.dtls_tx,"first_dtls_rx_ms":self.dtls_rx,
+ "client_hello_sends":self.hellos,"connected_ms":self.connected,"first_media_ms":self.first})
+    }
+}
 struct Leg {
+    timing: Timing,
     rtc: Rtc,
     sock: UdpSocket,
     deadline: Instant,
@@ -61,6 +107,7 @@ struct Leg {
 }
 impl Leg {
     fn new() -> Self {
+        let timing = Timing::new();
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_nonblocking(true).unwrap();
         let mut rtc = Rtc::builder()
@@ -75,6 +122,7 @@ impl Leg {
             sock,
             deadline: Instant::now(),
             wire: 0,
+            timing,
         }
     }
     fn drain(&mut self, on_packet: &mut impl FnMut(str0m::rtp::RtpPacket)) {
@@ -85,8 +133,14 @@ impl Leg {
                     break;
                 }
                 Output::Transmit(tx) => {
+                    self.timing.observe(&tx.contents, true);
                     self.wire +=
                         self.sock.send_to(&tx.contents, tx.destination).unwrap() as u64 + 28;
+                }
+                Output::Event(Event::IceConnectionStateChange(
+                    str0m::IceConnectionState::Connected | str0m::IceConnectionState::Completed,
+                )) => {
+                    self.timing.ice.get_or_insert_with(|| ms(self.timing.start));
                 }
                 Output::Event(Event::RtpPacket(p)) => on_packet(p),
                 _ => (),
@@ -103,6 +157,7 @@ impl Leg {
         for _ in 0..64 {
             match self.sock.recv_from(&mut buf) {
                 Ok((n, source)) => {
+                    self.timing.observe(&buf[..n], false);
                     self.wire += n as u64 + 28;
                     let d = Receive {
                         proto: Protocol::Udp,
@@ -150,58 +205,124 @@ enum Engine {
     Flux,
     Webrtc,
 }
-fn setup(n: usize, engine: Engine, workers: usize) -> (Option<Reference>, Vec<Leg>, Mid) {
+fn negotiate(direction: Direction, server: Option<&mut Reference>) -> (Leg, Mid, Option<Leg>) {
+    let mut client = Leg::new();
+    let mut change = client.rtc.sdp_api();
+    let mid = change.add_media(MediaKind::Audio, direction, None, None, None);
+    let (offer, pending) = change.apply().unwrap();
+    client.drain(&mut |_| {});
+    let mut direct = None;
+    let answer = if let Some(s) = server {
+        s.answer(offer.to_sdp_string())
+    } else {
+        let mut sub = Leg::new();
+        let answer = sub.rtc.sdp_api().accept_offer(offer).unwrap();
+        sub.timing.sdp = ms(sub.timing.start);
+        sub.drain(&mut |_| {});
+        direct = Some(sub);
+        answer
+    };
+    client.rtc.sdp_api().accept_answer(pending, answer).unwrap();
+    client.timing.sdp = ms(client.timing.start);
+    client.drain(&mut |_| {});
+    (client, mid, direct)
+}
+struct Setup {
+    server: Option<Reference>,
+    legs: Vec<Leg>,
+    mid: Mid,
+    probes: usize,
+    group_ms: f64,
+    cold_ms: f64,
+}
+fn setup(n: usize, engine: Engine, workers: usize) -> Setup {
+    let cold = Instant::now();
     let mut server = match engine {
         Engine::Direct => None,
         Engine::Flux => Some(Reference::new(workers, false)),
         Engine::Webrtc => Some(Reference::new(workers, true)),
     };
-    let mut clients = Vec::new();
-    let mut publisher = None;
-    for i in 0..=n {
-        let mut client = Leg::new();
-        let mut change = client.rtc.sdp_api();
-        let mid = change.add_media(
-            MediaKind::Audio,
-            if i == 0 {
-                Direction::SendOnly
-            } else {
-                Direction::RecvOnly
-            },
-            None,
-            None,
-            None,
-        );
-        publisher.get_or_insert(mid);
-        let (offer, pending) = change.apply().unwrap();
-        client.drain(&mut |_| {});
-        if let Some(s) = &mut server {
-            let answer = s.answer(offer.to_sdp_string());
-            client.rtc.sdp_api().accept_answer(pending, answer).unwrap();
-        } else {
-            let mut sub = Leg::new();
-            let answer = sub.rtc.sdp_api().accept_offer(offer).unwrap();
-            sub.drain(&mut |_| {});
-            client.rtc.sdp_api().accept_answer(pending, answer).unwrap();
-            client.drain(&mut |_| {});
-            clients.extend([client, sub]);
-            break;
+    let ready = Instant::now();
+    let (publisher, mid, direct) = negotiate(Direction::SendOnly, server.as_mut());
+    let mut legs = vec![publisher];
+    legs.extend(direct);
+    let deadline = ready + Duration::from_secs(30);
+    // A subscriber joins a room with a connected publisher. SDP on the
+    // control pipe can block, so pump all earlier legs on this thread.
+    if server.is_some() {
+        while !legs[0].rtc.is_connected() {
+            legs[0].pump(|_| {});
+            assert!(Instant::now() < deadline, "publisher handshake timed out");
+            std::thread::sleep(Duration::from_micros(40));
         }
-        client.drain(&mut |_| {});
-        clients.push(client);
-        for leg in &mut clients {
-            leg.pump(|_| {});
-        }
+        legs[0].timing.connected = Some(ms(legs[0].timing.start));
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !clients.iter().all(|c| c.rtc.is_connected()) {
-        for leg in &mut clients {
-            leg.pump(|_| {});
+    let packet = payload();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut probes = 0;
+    let mut next = Instant::now();
+    let mut connected = None;
+    std::thread::scope(|scope| {
+        if let Some(s) = server.as_mut() {
+            scope.spawn(move || {
+                for _ in 0..n {
+                    let (leg, _, _) = negotiate(Direction::RecvOnly, Some(s));
+                    if tx.send(leg).is_err() {
+                        return;
+                    }
+                }
+            });
         }
-        std::thread::sleep(Duration::from_micros(100));
-        assert!(Instant::now() < deadline, "ICE/DTLS timeout");
+        loop {
+            legs.extend(rx.try_iter());
+            for (idx, leg) in legs.iter_mut().enumerate() {
+                let mut first = None;
+                leg.pump(|p| {
+                    assert!(
+                        idx > 0
+                            && p.payload == packet
+                            && p.header.timestamp % 960 == 0
+                            && (p.header.timestamp / 960) < probes as u32
+                    );
+                    first.get_or_insert_with(Instant::now);
+                });
+                if leg.timing.connected.is_none() && leg.rtc.is_connected() {
+                    leg.timing.connected = Some(ms(leg.timing.start));
+                }
+                if let Some(t) = first {
+                    leg.timing
+                        .first
+                        .get_or_insert(t.duration_since(leg.timing.start).as_secs_f64() * 1000.);
+                }
+            }
+            if legs.len() == n + 1 && legs.iter().all(|l| l.timing.connected.is_some()) {
+                connected.get_or_insert_with(Instant::now);
+                if legs[1..].iter().all(|l| l.timing.first.is_some()) {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "ICE/DTLS or first SRTP timeout");
+            // Start as soon as one subscriber connects. No all-peer barrier for media.
+            if Instant::now() >= next
+                && legs[0].rtc.is_connected()
+                && legs[1..].iter().any(|l| l.rtc.is_connected())
+            {
+                legs[0].send(mid, probes as u64, packet.clone());
+                probes += 1;
+                next = Instant::now() + Duration::from_millis(20);
+            }
+            std::thread::sleep(Duration::from_micros(40));
+        }
+    });
+    let end = connected.unwrap();
+    Setup {
+        server,
+        legs,
+        mid,
+        probes,
+        group_ms: end.duration_since(ready).as_secs_f64() * 1000.,
+        cold_ms: end.duration_since(cold).as_secs_f64() * 1000.,
     }
-    (server, clients, publisher.unwrap())
 }
 fn cpu(pid: u32) -> f64 {
     let v = Command::new("ps")
@@ -243,12 +364,19 @@ fn measure(
     warm: usize,
     count: usize,
 ) -> (Value, Vec<u64>) {
-    let join = Instant::now();
-    let (server, mut legs, mid) = setup(n, engine, workers);
+    let Setup {
+        server,
+        mut legs,
+        mid,
+        probes,
+        group_ms,
+        cold_ms,
+    } = setup(n, engine, workers);
+    let peers: Vec<_> = legs[1..].iter().map(|l| l.timing.first.unwrap()).collect();
+    let timings: Vec<_> = legs.iter().map(|l| l.timing.snapshot()).collect();
     let pid = server.as_ref().map(|s| s.child.id());
     let idle = pid.map(crate::voice::rss);
     let packet = payload();
-    let mut first = None;
     let mut times = vec![None; warm + count];
     let mut seen = vec![false; count * n];
     let mut seq_offsets = vec![None; n];
@@ -293,20 +421,21 @@ fn measure(
                 late += usize::from(t > due + Duration::from_millis(1));
             }
             times[id] = Some(t);
-            legs[0].send(mid, id as u64, packet.clone());
+            legs[0].send(mid, (id + probes) as u64, packet.clone());
         }
         for (i, c) in legs.iter_mut().enumerate() {
             c.pump(|p| {
                 let t = Instant::now();
                 assert!(i > 0 && p.payload == packet);
-                let id = p.header.timestamp as usize / 960;
+                let Some(id) = (p.header.timestamp as usize / 960).checked_sub(probes) else {
+                    return;
+                };
                 assert_eq!(p.header.timestamp % 960, 0);
                 let offset = (*p.seq_no as u16).wrapping_sub(id as u16);
                 assert_eq!(*seq_offsets[i - 1].get_or_insert(offset), offset);
                 let Some(sent_at) = times[id] else {
                     panic!("unsent sequence")
                 };
-                first.get_or_insert(t.duration_since(join).as_secs_f64() * 1000.);
                 if id < warm {
                     return;
                 }
@@ -334,7 +463,10 @@ fn measure(
     scheduled.sort_unstable();
     let row = json!({
     "fanout":n,"workers":workers,"rooms":1,"profile":"Opus 20ms / 80B / SRTP","sequence_offsets":seq_offsets,
-    "join_first_ms":first,"idle_rss_kib":idle,"active_rss_kib":pid.map(crate::voice::rss),
+    "group_setup_ms":group_ms,"cold_group_setup_ms":cold_ms,
+    "peer_join_to_first_media_ms":peers,"connection_timings":timings,
+    "unique_delivered":samples.len(),"late":late,
+    "idle_rss_kib":idle,"active_rss_kib":pid.map(crate::voice::rss),
     "offered_in_pps":50,"offered":count,"sent":sent,"unsent":count-sent,"late_inputs":late,
     "delivered":samples.len(),"duplicates":duplicates,"lost":sent*n-samples.len(),"during_window":in_window,
     "window_sec":seconds,"mpps":mpps,"payload_mbps":mpps*640.,"wire_ipv4_mbps":bytes as f64*8./seconds/1e6,

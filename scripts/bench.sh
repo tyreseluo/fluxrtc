@@ -10,6 +10,7 @@ out="results/$(date -u +%Y%m%d-%H%M%S)-$$"
 suite=A,B,C,D
 stacks=fluxrtc,naive,webrtc-rs,livekit
 mode=run
+publication=0
 args=()
 while (($#)); do
   case $1 in
@@ -18,14 +19,22 @@ while (($#)); do
     --suite) suite=$2; shift ;;
     --stacks) stacks=$2; shift ;;
     --seconds|--workers|--fanout|--seed|--repeat) args+=("$1" "$2"); shift ;;
+    --require-clean) publication=1 ;;
     --smoke) args+=("$1");;
-    --help|-h) echo 'bench.sh [--smoke|--profile-alloc|--render|--verify] [--out DIR] [--suite A,B,C,D] [--workers 1,6,18] [--fanout 1,8,32,128] [--stacks fluxrtc,naive,webrtc-rs,livekit] [--seed 42] [--repeat 5] [--seconds 60]'; exit ;;
+    --help|-h) echo 'bench.sh [--require-clean] [--smoke|--profile-alloc|--render|--verify] [--out DIR] [--suite A,B,C,D] [--workers 1,6,18] [--fanout 1,8,32,128] [--stacks fluxrtc,naive,webrtc-rs,livekit] [--seed 42] [--repeat 5] [--seconds 60]'; exit ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
 done
+export FLUXRTC_REQUIRE_CLEAN=$publication
 if [[ $mode == render || $mode == verify ]]; then
   exec python3 "$b/tables.py" "$mode" "$out"
+fi
+export FLUXRTC_START_COMMIT
+FLUXRTC_START_COMMIT=$(git rev-parse HEAD)
+if ((publication)); then
+  [[ -z $(git status --porcelain) ]] || { echo "Publication requires a clean Git checkout" >&2; exit 1; }
+  python3 "$b/tables.py" preflight "$out" "${args[@]}" --require-clean
 fi
 if [[ -e $out/runs.jsonl ]]; then echo "Choose a fresh --out directory, $out already contains runs" >&2; exit 1; fi
 mkdir -p "$out"
@@ -72,5 +81,6 @@ fi
 stage=allocation
 target/release/alloc_probe >>"$out/runs.jsonl"
 stage=report
+if ((publication)); then args+=(--require-clean); fi
 python3 "$b/tables.py" record "$out" "${args[@]}"
 python3 "$b/tables.py" verify "$out"

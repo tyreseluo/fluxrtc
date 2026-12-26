@@ -18,13 +18,14 @@ def usage(pid):
     return int(rss), seconds
 
 
-async def measure(server, url):
+async def measure(server, url, cold):
     tokens = json.loads(os.environ["FLUX_TOKENS"])
     n = len(tokens) - 1
     count = int(os.environ["FLUX_PULSES"])
     rooms = [rtc.Room() for _ in tokens]
     subscribed = [asyncio.Event() for _ in range(n)]
-    samples, tasks, first = [], [], []
+    samples, tasks, first = [], [], [None]*n
+    joined = [None]*n
     pending = {}
     # At 260 ms/marker, a bin is reused only after >8 seconds.
     bins = [10 + 3*i for i in range(32)]
@@ -50,8 +51,8 @@ async def measure(server, url):
             if index in seen or now-t > 2_000_000_000:
                 continue
             seen.add(index)
-            if not first:
-                first.append(now)
+            if first[index] is None:
+                first[index] = (now-joined[index])/1e6
             if not warm:
                 samples.append(now-t)
                 received[index] += 1
@@ -64,11 +65,30 @@ async def measure(server, url):
                 tasks.append(asyncio.create_task(listen(index, stream)))
             room.on("track_subscribed", subscribe)
         join = clock()
-        await asyncio.gather(*(r.connect(url, token) for r, token in zip(rooms, tokens)))
+        await rooms[0].connect(url, tokens[0])
         source = rtc.AudioSource(48000, 1, queue_size_ms=40)
         track = rtc.LocalAudioTrack.create_audio_track("tone", source)
         await rooms[0].local_participant.publish_track(track)
-        await asyncio.gather(*(e.wait() for e in subscribed))
+        async def connect(index):
+            joined[index] = clock()
+            await rooms[index+1].connect(url, tokens[index+1])
+            await subscribed[index].wait()
+
+        async def probe():
+            # Continuous pre-roll while subscribers negotiate independently.
+            key = bins[16]
+            pending[key] = clock(), set(), True
+            while any(t is None for t in first):
+                t, seen, _ = pending[key]
+                pending[key] = clock(), seen, True
+                await source.capture_frame(rtc.AudioFrame(tones[key], 48000, 1, 960))
+                await asyncio.sleep(.02)
+
+        pilot = asyncio.create_task(probe())
+        tasks.append(pilot)
+        await asyncio.gather(*(connect(i) for i in range(n)))
+        connected = clock()
+        await pilot
         idle, _ = usage(server.pid)
         late = 0
 
@@ -102,12 +122,13 @@ async def measure(server, url):
             raise RuntimeError(f"no verified markers for some subscribers: {received}")
         return dict(fanout=n, rooms=1, workers=int(os.environ["GOMAXPROCS"]),
                     profile="SDK decoded PCM tone marker / 260 ms", offered=count, sent=count,
-                    delivered=len(samples), during_window=in_window, unsent=0, late_inputs=late,
+                    unique_delivered=len(samples), late=late, delivered=len(samples), during_window=in_window, unsent=0, late_inputs=late,
                     lost=count*n-len(samples), per_subscriber=received, latencies=samples,
                     window_sec=count*.26, markers_per_second=in_window/(count*.26),
                     cpu_scope="child SFU only per decoded marker", idle_rss_kib=idle, active_rss_kib=active,
                     cpu_ns_out=(last_cpu-cpu)*1e9/in_window if last_cpu > cpu else None,
-                    join_first_ms=(first[0]-join)/1e6)
+                    group_setup_ms=(connected-join)/1e6, cold_group_setup_ms=(connected-cold)/1e6,
+                    peer_join_to_first_media_ms=first)
     finally:
         for t in tasks:
             t.cancel()
@@ -126,6 +147,7 @@ rtc:
   ips:
     includes: ["127.0.0.0/8"]
 """
+    cold = time.monotonic_ns()
     server = subprocess.Popen([BIN, "--dev", "--bind", "127.0.0.1", "--node-ip",
                                "127.0.0.1", "--config-body", cfg], stdout=subprocess.DEVNULL)
     try:
@@ -135,7 +157,7 @@ rtc:
                     break
             except OSError:
                 await asyncio.sleep(.01)
-        print(json.dumps(await measure(server, f"ws://127.0.0.1:{http}")))
+        print(json.dumps(await measure(server, f"ws://127.0.0.1:{http}", cold)))
     finally:
         server.terminate()
         try:

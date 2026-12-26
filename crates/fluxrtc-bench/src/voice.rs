@@ -50,36 +50,77 @@ pub fn wait(t: Instant) {
     }
 }
 pub fn cross(count: u64) -> (Value, Vec<u64>) {
-    let (mut tx, mut rx) = audio_bus(key(), TurnId(1), 256);
+    const DEPTH: u64 = 256;
+    const PERIOD_NS: u64 = 10_000;
+    let (mut tx, mut rx) = audio_bus(key(), TurnId(1), DEPTH as usize);
+    for i in 0..DEPTH {
+        assert_eq!(tx.try_push_frame(frame(i)), SendOutcome::Queued);
+    }
+    let ready = std::sync::Barrier::new(2);
     let expected = AtomicU64::new(u64::MAX);
-    let start = Instant::now() + Duration::from_millis(1);
+    let consumed = AtomicU64::new(0);
+    // A common timebase predates startup. Only the producer's scheduled
+    // interval starts at the rendezvous, after the consumer warmed its pages.
+    let origin = Instant::now();
     std::thread::scope(|s| {
         let reader = s.spawn(|| {
-            let mut samples = Vec::with_capacity(count as usize);
-            while (samples.len() as u64) < expected.load(Acquire) {
+            let mut samples = vec![0u64; count as usize];
+            for slot in samples.iter_mut().step_by(4096 / 8) {
+                *black_box(slot) = 1;
+            }
+            for i in 0..DEPTH {
+                assert_eq!(rx.try_pop_frame(), Some(frame(i)));
+            }
+            let mut received = 0;
+            let mut previous = None;
+            let mut max_gap = 0;
+            ready.wait();
+            while received < expected.load(Acquire) {
                 if let Some(f) = rx.try_pop_frame() {
-                    samples.push(start.elapsed().as_nanos() as u64 - f.pts_us);
+                    let now = origin.elapsed().as_nanos() as u64;
+                    samples[received as usize] = now - f.pts_us;
+                    received += 1;
+                    consumed.store(received, Release);
+                    if let Some(last) = previous.replace(now) {
+                        max_gap = max_gap.max(now - last);
+                    }
                     assert_eq!(f, frame(f.pts_us));
                 } else {
                     spin_loop();
                 }
             }
-            samples
+            samples.truncate(received as usize);
+            (samples, max_gap)
         });
+        ready.wait();
+        let start = Instant::now() + Duration::from_micros(200);
+        let mut late = 0u64;
+        let mut peak = 0;
+        let mut sent = 0;
         for i in 0..count {
-            wait(start + Duration::from_micros(i * 10));
-            let result = tx.try_push_frame(frame(start.elapsed().as_nanos() as u64));
-            assert!(matches!(
-                result,
-                SendOutcome::Queued | SendOutcome::QueueFull
-            ));
+            let due = start + Duration::from_nanos(i * PERIOD_NS);
+            wait(due);
+            let now = Instant::now();
+            late += u64::from(now.duration_since(due).as_nanos() >= PERIOD_NS as u128);
+            let t = now.duration_since(origin).as_nanos() as u64;
+            match tx.try_push_frame(frame(t)) {
+                SendOutcome::Queued => {
+                    sent += 1;
+                    // Sample at producer completion. A consumer can already be releasing
+                    // the next slot, so bound the observation by the actual ring size.
+                    peak = peak.max((sent - consumed.load(Acquire)).clamp(1, DEPTH));
+                }
+                SendOutcome::QueueFull => peak = DEPTH,
+                other => panic!("unexpected bus result {other:?}"),
+            }
         }
         let lost = tx.gap_frames();
-        expected.store(count - lost, Release);
-        let samples = reader.join().unwrap();
+        expected.store(sent, Release);
+        let (samples, max_gap) = reader.join().unwrap();
         assert_eq!(samples.len() as u64 + lost, count);
         (
-            json!({"offered":count,"lost":lost,"rate_pps":100000}),
+            json!({"offered":count,"lost":lost,"overflow_drops":lost,"producer_late_catches":late,
+ "queue_high_water":peak,"capacity":DEPTH,"max_consumer_gap_us":max_gap as f64/1000.,"rate_pps":100000}),
             samples,
         )
     })
@@ -262,6 +303,16 @@ async fn echo(agents: usize, count: u64) -> (Value, Vec<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn warm_bus_accounts_for_every_offer() {
+        let (row, latency) = cross(1000);
+        assert_eq!(
+            row["overflow_drops"].as_u64().unwrap() + latency.len() as u64,
+            1000
+        );
+        assert!((1..=256).contains(&row["queue_high_water"].as_u64().unwrap()));
+        assert!(row["producer_late_catches"].as_u64().unwrap() <= 1000);
+    }
     #[test]
     fn bounded() {
         let (mut tx, mut rx) = audio_bus(key(), TurnId(1), 1);

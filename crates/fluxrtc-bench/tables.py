@@ -14,6 +14,24 @@ import subprocess
 import sys
 
 mode, directory, *args = sys.argv[1:]
+require_clean = "--require-clean" in args or os.environ.get("FLUXRTC_REQUIRE_CLEAN") == "1"
+
+
+def opt(name, default, options):
+    return options[options.index(name)+1] if name in options else default
+
+
+def publication_config(options):
+    if "--smoke" in options or "--profile-alloc" in options:
+        raise ValueError("publication requires a measured, non-smoke run")
+    if int(opt("--repeat", 5, options)) < 5 or int(opt("--seconds", 60, options)) < 60:
+        raise ValueError("publication requires at least 5 rounds and 60-second windows")
+
+
+if mode == "preflight":
+    publication_config(args)
+    sys.exit(0)
+
 root = Path(directory)
 runs = root / "runs.jsonl"
 manifest = root / "manifest.json"
@@ -71,6 +89,7 @@ if mode == "record":
                 "crates/fluxrtc-bench/src/adapters/lk_echo.py",
                 "crates/fluxrtc-bench/src/adapters/lk_fanout.py", "crates/fluxrtc-bench/tables.py"]
     metadata = dict(commit=command("git", "rev-parse", "HEAD"),
+                    start_commit=os.environ.get("FLUXRTC_START_COMMIT"),
                     dirty=bool(command("git", "status", "--porcelain")),
                     host=platform.platform(), cores=os.cpu_count(),
                     rustc=command("rustc", "+1.98.0", "-Vv"), args=args,
@@ -110,6 +129,17 @@ def validate_matrix():
     args = metadata["args"]
     if hashlib.sha256(json.dumps(args).encode()).hexdigest() != metadata["config_sha256"]:
         raise ValueError("configuration digest mismatch")
+    if require_clean or "--require-clean" in args:
+        publication_config(args)
+        if (metadata.get("dirty") is not False or metadata.get("start_commit") != metadata["commit"]
+                or command("git", "rev-parse", "HEAD") != metadata["commit"]
+                or command("git", "status", "--porcelain")):
+            raise ValueError("publication requires the original clean Git SHA throughout")
+        if (root / "failure.json").exists():
+            raise ValueError("failed run cannot be published")
+        for name, expected in metadata["inputs"].items():
+            if digest(Path(name)) != expected:
+                raise ValueError(f"input changed since measurement: {name}")
     if args == ["--profile-alloc"]:
         return
 
@@ -140,7 +170,7 @@ def validate_matrix():
                 for agents in (1, 10, 100, 1000):
                     need("A2", "AgentSession / embedded", idx, agents)
             if "A" in suites and key == "livekit":
-                need("A2", "LiveKit 1.14.1 SDK + IPC", idx, None, workers[0])
+                need("A2-ipc", "LiveKit 1.14.1 SDK + IPC", idx, None, workers[0])
             if "B" in suites and key in ("fluxrtc", "naive"):
                 for n in (1, 8, 32, 128):
                     need("B0", "naive-clone" if key == "naive" else "FluxRTC Router + PacketArena", idx, n)
@@ -151,7 +181,8 @@ def validate_matrix():
                     continue
                 for suite in ("B", "C"):
                     if suite in suites:
-                        need("B2" if suite == "B" else "C-media", engines[key], idx, n, w)
+                        b2 = "B2-sdk-pcm" if key == "livekit" else "B2"
+                        need(b2 if suite == "B" else "C-media", engines[key], idx, n, w)
     for idx in rounds:
         if "B" in suites and set(stacks).intersection(("fluxrtc", "webrtc-rs")):
             need("B-calibration", "direct str0m", idx, 1, 1)
@@ -167,8 +198,49 @@ def validate_matrix():
             continue
         p = tuple(r["profile"][k] for k in ("loss", "burst", "rtt_ms", "jitter_ms")) if r["suite"].startswith("D-") else None
         got[r["suite"], r["engine"], r["round"], r.get("fanout", r.get("agents")), r.get("workers"), p, r.get("direction")] += 1
+        validate_samples(r, smoke, int(opt("--seconds", 60)))
     if not wanted or got != wanted:
         raise ValueError(f"matrix mismatch: missing {list((wanted-got).items())[:2]}, extra {list((got-wanted).items())[:2]}")
+
+
+def validate_samples(r, smoke, seconds):
+    suite = r["suite"]
+    frames = 30 if smoke else seconds*50
+    pulses = 5 if smoke else (seconds*100+25)//26
+    samples = r.get("samples", 0)
+
+    def check(ok):
+        if not ok:
+            raise ValueError(f"sample or duration mismatch: {suite}, {r['engine']}, round {r['round']}")
+
+    if suite == "A1":
+        check(r["offered"] == (5000 if smoke else 1_000_000) and samples > 0
+              and 0 <= r["producer_late_catches"] <= r["offered"]
+              and 0 <= r["overflow_drops"] == r["lost"] and 1 <= r["queue_high_water"] <= r["capacity"] == 256)
+    elif suite == "A2":
+        check(samples == (4 if smoke else frames)*r["agents"])
+    elif suite == "A2-ipc":
+        check(samples > 0 and r["lost_markers"] >= 0 and samples + r["lost_markers"] == pulses)
+    elif suite == "B0":
+        check(r["inputs"] == (10000 if smoke else 1_000_000)
+              and r["inputs"]*r["fanout"] == r["delivered"] and r["lost"] == 0)
+    elif suite in ("B2", "B2-sdk-pcm", "B-calibration"):
+        sdk = suite == "B2-sdk-pcm"
+        check(r["offered"] == (pulses if sdk else frames) and r["rooms"] == 1
+              and 0 <= r["late"] == r["late_inputs"] <= r["sent"] <= r["offered"]
+              and r["unique_delivered"] == samples > 0 and r["lost"] >= 0
+              and abs(r["window_sec"] - (pulses*.26 if sdk else frames/50)) < 1e-8)
+        if not sdk:
+            check(len(r["connection_timings"]) == 1 + r["fanout"])
+    elif suite == "C-exec":
+        check(r["exec_ready_ms"] > 0 and r["create_rpc_ms"] > 0 and r["first_exec"] == (r["round"] == 0))
+    elif suite == "D-audio":
+        check(r["audio"]["frames"] == (1000 if smoke else 30000))
+    elif suite.startswith("D-"):
+        check(samples + r["unrecovered"] == (20 if smoke else 200) and r["unrecovered"] >= 0)
+    if suite in ("B2", "B2-sdk-pcm", "B-calibration", "C-media"):
+        joins = r["peer_join_to_first_media_ms"]
+        check(len(joins) == r["fanout"] and min(joins) > 0 and r["cold_group_setup_ms"] >= r["group_setup_ms"] > 0)
 
 
 def merged_quantile(histograms, weights, q):
@@ -217,17 +289,20 @@ def quantile_ci(histograms, q, denominator=None):
 
 
 validate_matrix()
-out = ["# FluxRTC measurement harness", "", f"{metadata['cpu']} · {metadata['cores']} logical CPUs · {metadata['host']}",
+out = ["# FluxRTC benchmark results", "", f"{metadata['cpu']} · {metadata['cores']} logical CPUs · {metadata['host']}",
+       f"Commit `{metadata['commit']}` · {'dirty' if metadata['dirty'] else 'clean'} · "
+       f"{1 if '--smoke' in metadata['args'] else opt('--repeat', 5, metadata['args'])} rounds",
        "", "Smoke validation only." if "--smoke" in metadata["args"] else "Fixed offered load. No capacity ranking.",
        "", "[Manifest](manifest.json) · [Raw runs](runs.jsonl). Raw histogram files contain sorted nanoseconds.",
        "B0 measures Router + PacketArena with post-route bounded delivery. Allocation scope excludes the network.",
        "A1 uses two threads without core pinning. PCM timings include scheduled queue delay. LiveKit is a public SDK echo, with no private-routing comparison.",
        "B2 uses one room per child SFU, with independent worker counts. CPU excludes generators. LiveKit FFI decoded markers have a separate clock boundary and unit from RTP.",
-       "C-exec uses stock fluxrtcd (signaling), LiveKit and the webrtc-rs adapter. C-media uses child SFUs including the separate FluxRTC Mux process. First exec does not imply cold disk.",
+       "C-exec uses live fluxrtcd (ephemeral ports), LiveKit and the webrtc-rs adapter. C-media uses child SFUs including the separate FluxRTC Mux process. First exec does not imply cold disk.",
        "D uses frame-level simulation. A packet received after 100 ms is a gap. PLC is excluded. Video percentiles exclude unrecovered trials, counted separately.",
        "No stable p99.9 ranking below one million observations. N/M indicates insufficient measurements.", "",
 
-       "## Run details", "", "<details><summary>All measurements and raw histograms</summary>", "", line("Suite", "Adapter", "Round", "Status", "Measurements", "Samples", "p50 µs", "p95 µs", "p99 µs", "p99.9 µs"),
+       ]
+details = ["## Run details", "", "<details><summary>All measurements and raw histograms</summary>", "", line("Suite", "Adapter", "Round", "Status", "Measurements", "Samples", "p50 µs", "p95 µs", "p99 µs", "p99.9 µs"),
        "|" + "---|" * 10]
 groups = defaultdict(list)
 checksums = {}
@@ -239,11 +314,11 @@ if sorted(r["fanout"] for r in rows if r["suite"] == "alloc") != [1, 8, 32, 128]
 for row in rows:
     suite = row["suite"]
     key = row["engine"]
-    skip = {"suite", "engine", "round", "status", "phases", "per_room", "samples", "histogram",
+    skip = {"connection_timings", "peer_join_to_first_media_ms", "sequence_offsets", "per_subscriber", "suite", "engine", "round", "status", "phases", "per_room", "samples", "histogram",
             "p50_us", "p95_us", "p99_us", "p999_us"}
     if "histogram" in row:
         data = json.loads((root / row["histogram"]).read_text())
-        if len(data) != row["samples"] or data != sorted(data):
+        if not data or data[0] < 0 or len(data) != row["samples"] or data != sorted(data):
             raise ValueError("bad histogram")
         for p in (50, 95, 99, 999):
             scale = 1000 if p == 999 else 100
@@ -251,7 +326,7 @@ for row in rows:
                 raise ValueError("percentile mismatch")
     if suite == "alloc" and any(row[k] for k in ("alloc_calls", "alloc_bytes", "dealloc_calls", "realloc_calls", "drops", "outstanding")):
         raise ValueError("allocation contract failed")
-    if suite == "alloc" and (row["positive_control"] != 1 or row["outputs"] != row["inputs"] * row["fanout"]):
+    if suite == "alloc" and (row["inputs"] != 1_000_000 or row["positive_control"] != 1 or row["outputs"] != row["inputs"] * row["fanout"]):
         raise ValueError("bad allocation positive control or missing egress")
     if suite == "A1" and row["samples"] + row["lost"] != row["offered"]:
         raise ValueError("AudioBus accounting mismatch")
@@ -260,7 +335,7 @@ for row in rows:
     if suite == "B0":
         if checksums.setdefault((row["fanout"], row["inputs"]), row["checksum"]) != row["checksum"]:
             raise ValueError("B0 workloads do not agree")
-    if suite in ("B2", "B-calibration"):
+    if suite in ("B2", "B2-sdk-pcm", "B-calibration"):
         if (row["samples"] != row["delivered"] or row["sent"] + row["unsent"] != row["offered"]
                 or row["lost"] + row["delivered"] != row["sent"] * row["fanout"]
                 or not 0 < row["during_window"] <= row["delivered"]):
@@ -271,7 +346,7 @@ for row in rows:
                 raise ValueError("missing or duplicate LiveKit subscriber deliveries")
         elif len(row["sequence_offsets"]) != row["fanout"] or None in row["sequence_offsets"]:
             raise ValueError("missing RTP correlation")
-    if suite in ("B2", "B-calibration", "A1", "A2"):
+    if suite in ("B2", "B2-sdk-pcm", "B-calibration", "A1", "A2", "A2-ipc"):
         latencies[suite, key, row.get("fanout", row.get("agents", 0)), row.get("workers", 1)].append(row)
     if suite.startswith("D-") and row["profile"]["burst"] == 8 and row["profile"]["rtt_ms"] == 80 and not row["profile"]["jitter_ms"]:
         if row.get("direction", "Down") == "Down":
@@ -290,22 +365,12 @@ for row in rows:
             else:
                 metrics.append(f"{k}={fmt(v)}")
     samples = f"[{row['samples']}]({row['histogram']})" if "histogram" in row else "—"
-    out.append(line(suite, key, row.get("round", 0), row["status"], " · ".join(metrics), samples,
+    details.append(line(suite, key, row.get("round", 0), row["status"], " · ".join(metrics), samples,
                     *(row.get(k, "—") for k in ("p50_us", "p95_us", "p99_us", "p999_us"))))
 
-out += ["", "</details>", "", "## Goodput across independent rounds", "",
-        "Bootstrap percentile interval for mean delivered Mpps, 2,000 resamples with seed 42.", "",
-        line("Suite", "Engine", "Fanout", "Workers", "Runs", "Mean Mpps", "95% CI"), "|" + "---|" * 7]
-for key, values in sorted(groups.items()):
-    out.append(line(*key, len(values), statistics.mean(values), ci(values)))
-out += ["", "## Steady-state allocations", ""]
-for r in rows:
-    if r["suite"] == "alloc":
-        out.append(f"- N={r['fanout']}, {r['inputs']:,} packets, {r['outputs']:,} outputs, 0 calls / 0 B")
-out += ["", "## Pooled latency in µs [95% CI]", "",
-        "2,000 independent-round bootstrap samples. Each resample merges raw histograms before quantile selection.",
-        "N denotes agents or subscribers. Tail estimates under one million samples are descriptive only.",
-        "", line("Suite", "Engine", "N", "Workers", "Samples", "p50", "p99", "p99.9"), "|" + "---|"*8]
+def table(title, note, columns, body):
+    if body:
+        out.extend(["", "## " + title, "", note, "", line(*columns), "|" + "---|"*len(columns), *body])
 
 
 def raw(group):
@@ -313,16 +378,104 @@ def raw(group):
             for r in sorted(group, key=lambda r: r["round"])]
 
 
-for key, group in sorted(latencies.items()):
+def grouped(suite, *keys):
+    by = defaultdict(list)
+    for r in rows:
+        if r["suite"] == suite:
+            by[tuple(r[k] for k in keys)].append(r)
+    return sorted(by.items())
+
+
+def totals(group, *keys):
+    return [sum(r[k] for r in group) for k in keys]
+
+
+def medians(group, *keys):
+    return [statistics.median(r[k] for r in group) if all(r[k] is not None for r in group) else None for k in keys]
+
+
+def latency(group):
     hist = raw(group)
-    out.append(line(*key, sum(map(len, hist)), *(quantile_ci(hist, q) for q in (500, 990, 999))))
-    other = ("B2", "webrtc-rs 0.14.0", *key[2:])
-    if key[1] == "FluxRTC Mux + Router" and other in latencies:
-        pair = raw(latencies[other])
-        out.append(line("B2", "Paired latency ratio FluxRTC / webrtc-rs", *key[2:], "—",
-                        *(quantile_ci(hist, q, pair) for q in (500, 990, 999))))
+    return [quantile_ci(hist, q) for q in (500, 990, 999)]
+
+
+def traffic(group):
+    return totals(group, "offered", "sent", "late", "unique_delivered", "lost")
+
+
+def joins(group):
+    values = sorted(v for r in group for v in r["peer_join_to_first_media_ms"])
+    return [statistics.median(values), values[(99*len(values)+99)//100-1]]
+
+
+out.extend(["Latency intervals use 2,000 bootstrap draws of independent rounds. Raw histograms are merged within each draw.",
+            "Latency percentiles include successful deliveries only. Loss and missed deadlines are reported separately."])
+
+table("A0 · Same-thread AudioBus", "160 samples per 10 ms PCM block.",
+      ["Engine", "Rounds", "Mean ns / pair", "95% CI"],
+      [line(*k, len(g), statistics.mean(r["ns_per_pair"] for r in g), ci([r["ns_per_pair"] for r in g]))
+       for k, g in grouped("A0", "engine")])
+body = []
+for k, g in grouped("A1", "engine"):
+    offered, received, dropped, catches = totals(g, "offered", "samples", "overflow_drops", "producer_late_catches")
+    body.append(line(*k, offered, received, dropped, f"{100*dropped/offered:.5f}%", catches,
+                     max(r["queue_high_water"] for r in g), max(r["max_consumer_gap_us"] for r in g), *latency(g)))
+table("A1 · Cross-thread AudioBus", "100,000 offers/s. The producer catches up when at least one 10 µs period late. Queue depth is sampled at enqueue.",
+      ["Engine", "Offered", "Delivered", "Overflow", "Drop rate", "Late catches", "Peak / 256", "Max consumer gap µs",
+       "p50 µs", "p99 µs", "p99.9 µs"], body)
+table("A2 · Embedded private echo", "Scheduled PCM to local playback. RSS deltas are medians in KiB per agent.",
+      ["Agents", "Owner replies", "Unauthorized", "Dormant KiB", "Active KiB", "p50 µs", "p99 µs", "p99.9 µs"],
+      [line(*k, *totals(g, "owner_replies", "unauthorized"),
+            *medians(g, "dormant_delta_kib_each", "active_delta_kib_each"), *latency(g)) for k, g in grouped("A2", "agents")])
+table("A2-ipc · LiveKit SDK public echo", "Capture to decoded reply through WebRTC and a separate PCM process.",
+      ["Engine", "Workers", "Verified", "Lost", "p50 µs", "p99 µs", "p99.9 µs"],
+      [line(*k, *totals(g, "samples", "lost_markers"), *latency(g)) for k, g in grouped("A2-ipc", "engine", "workers")])
+allocation = {r["fanout"]: r for r in rows if r["suite"] == "alloc"}
+table("B0 · Router and packet arena", "Steady-state heap verification uses a separate single-thread process.",
+      ["Fanout", "Inputs", "Outputs", "Heap", "Outstanding"],
+      [line(n, r["inputs"], r["outputs"], "0 calls / 0 B", r["outstanding"]) for n, r in sorted(allocation.items())])
+table("B0 · Route throughput", "Mean millions of outputs per second across independent rounds.",
+      ["Engine", "Fanout", "Mean Mpps", "95% CI"],
+      [line(k[1], k[2], statistics.mean(v), ci(v)) for k, v in sorted(groups.items()) if k[0] == "B0"])
+table("B2 · Direct calibration", "One publisher and one receiver over loopback, with no SFU.",
+      ["Engine", "Samples", "p50 µs", "p99 µs", "p99.9 µs"],
+      [line(*k, *totals(g, "samples"), *latency(g)) for k, g in grouped("B-calibration", "engine")])
+load = ("engine", "fanout", "workers")
+columns = ["Engine", "N", "Workers", "Offered in", "Sent in", "Late in", "Unique out", "Lost out"]
+rtp = grouped("B2", *load)
+table("B2 · SRTP delivery", "One room at 50 packets/s. Inputs over 1 ms late are counted. Rates exclude drain time.",
+      columns + ["Mean Mpps", "95% CI", "Median IPv4 Mbps", "Median CPU ns/out"],
+      [line(*k, *traffic(g), statistics.mean(groups[("B2", *k)]), ci(groups[("B2", *k)]),
+            *medians(g, "wire_ipv4_mbps", "cpu_ns_out")) for k, g in rtp])
+table("B2 · SRTP latency", "Publisher pre-send to subscriber post-decrypt on one clock.",
+      ["Engine", "N", "Workers", "p50 µs", "p99 µs", "p99.9 µs"],
+      [line(*k, *latency(g)) for k, g in rtp])
+paired = []
+for (engine, n, w), g in rtp:
+    other = latencies.get(("B2", "webrtc-rs 0.14.0", n, w))
+    if engine == "FluxRTC Mux + Router" and other and len(g) > 1:
+        if any(r["lost"] or r["unsent"] for r in g + other):
+            continue
+        a, b = raw(g), raw(other)
+        paired.append(line(n, w, *(quantile_ci(a, q, b) for q in (500, 990))))
+table("B2 · Paired latency ratios", "FluxRTC / webrtc-rs, same RTP workload. Only complete, lossless pairs are eligible.",
+      ["N", "Workers", "p50 ratio", "p99 ratio"], paired)
+table("B2-sdk-pcm · LiveKit FFI", "One tone marker per 260 ms, capture to decoded PCM. Late threshold is 2 ms. No ratios to SRTP.",
+      columns + ["p50 µs", "p99 µs", "p99.9 µs"],
+      [line(*k, *traffic(g), *latency(g)) for k, g in grouped("B2-sdk-pcm", *load)])
+table("C · Process and room lifecycle", "First process and warm medians. HTTP probes use localhost. Local library timing is unavailable for LiveKit.",
+      ["Engine", "Runs", "First ready ms", "Warm ready ms", "Local room µs", "Room RPC ms", "Idle RSS MiB"],
+      [line(*k, len(g), g[0]["exec_ready_ms"], *medians(g[1:], "exec_ready_ms"),
+            *medians(g, "local_room_spawn_us", "create_rpc_ms"), statistics.median(r["idle_rss_kib"] for r in g)/1024)
+       for k, g in grouped("C-exec", "engine")])
+for sdk, label in ((False, "SRTP"), (True, "decoded SDK PCM")):
+    table("C · Media joins and memory · " + label,
+          "Group medians start at process launch or ready. Individual joins start with subscriber negotiation. RSS excludes clients.",
+          ["Engine", "N", "Workers", "Cold group ms", "Ready group ms", "Peer p50 ms", "Peer p99 ms", "Idle MiB", "Active MiB"],
+          [line(*k, *medians(g, "cold_group_setup_ms", "group_setup_ms"), *joins(g), *medians(g, "idle_mib", "active_mib"))
+           for k, g in grouped("C-media", *load) if k[0].startswith("LiveKit") == sdk])
 if weak:
-    out += ["", "## Weak network simulation", "",
+    out += ["", "## D · Weak network simulation", "",
             "All rounds, B = 8 packets, RTT = 80 ms, jitter = 0 ms. Other profiles are in run details.",
             "", line("Downlink loss", "Mode", "Playable by 100 ms", "Repaired", "Residual gap", "Wire overhead"), "|" + "---|" * 6]
     for (suite, loss, engine), group in sorted(weak.items()):
@@ -342,13 +495,17 @@ out += ["", "## External references", "", "Historical workloads, excluded from c
         "| [mediasoup v3](https://mediasoup.org/documentation/v3/scalability/) | One single-core worker | Roughly 500+ consumers. Each peer may consume multiple tracks. |",
         "| [CoSMo 2018](https://mediasoup.org/resources/CoSMo_ComparativeStudyOfWebrtcOpenSourceSfusForVideoConferencing.pdf#page=5) | AWS c4.4xlarge, seven users/room, Janus 0.4.3 and mediasoup 2.2.3 | Receive bitrate began falling near 270 users. This was not a hard capacity ceiling. |",
         "| [Jitsi Videobridge](https://jitsi.org/jitsi-videobridge-performance-evaluation/) | 33 generators, 1,056 video and 1,056 audio streams | Above 550 Mbps, 20.3% average CPU |"]
+out.extend(["", *details, "", "</details>"])
 text = "\n".join(out) + "\n"
 if mode == "verify":
     if tables.read_text() != text:
         raise ValueError("tables differ from raw measurements")
     print(f"Verified {len(rows)} rows and {len(files)-1} raw histograms")
     for r in rows:
-        if r["suite"] in ("alloc", "A2", "B2") or (r.get("direction") == "Down" and r["profile"] == dict(loss=.3,burst=8,rtt_ms=80,jitter_ms=0,bps=10000000)):
+        if r["suite"] == "A1":
+            print("A1", *(f"{k}={r[k]}" for k in ("samples", "overflow_drops", "producer_late_catches",
+                                                "queue_high_water", "max_consumer_gap_us", "p50_us", "p99_us")))
+        if r["suite"] in ("alloc", "A2", "A2-ipc", "B2", "B2-sdk-pcm") or (r.get("direction") == "Down" and r["profile"] == dict(loss=.3,burst=8,rtt_ms=80,jitter_ms=0,bps=10000000)):
             print(r["suite"], r["engine"], r.get("fanout", ""), r.get("delivered", r.get("outputs", "")),
                   r.get("p99_us", r.get("public_echo_ms", r.get("audio", {}).get("playable_pct", ""))))
 else:
