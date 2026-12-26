@@ -69,10 +69,15 @@ fn transfer(a: &mut Peer, b: &mut Peer, drop_pt: Option<u8>) -> bool {
     dropped
 }
 pub(crate) fn edge(a: &mut Peer, mid: Mid) -> (ForwardEdge, PacketRewrite, Option<u8>) {
+    codec_edge(a, mid, CodecKind::Opus)
+}
+fn codec_edge(
+    a: &mut Peer,
+    mid: Mid,
+    codec: CodecKind,
+) -> (ForwardEdge, PacketRewrite, Option<u8>) {
     let downlink = DownlinkKey::new(a.key(), 0, 1);
-    let b = a
-        .bind(downlink, mid, None, CodecKind::Opus, ScopeEpoch(2))
-        .unwrap();
+    let b = a.bind(downlink, mid, None, codec, ScopeEpoch(2)).unwrap();
     let e = ForwardEdge {
         downlink,
         dst_ssrc: b.ssrc,
@@ -323,7 +328,7 @@ async fn passive_tcp_binding_over_framed_stream() {
 }
 
 #[tokio::test]
-async fn bidirectional_srtp_roaming_follows_selected_priority() {
+async fn bidirectional_srtp_pins_high_priority_path_across_two_lower_nominations() {
     let room = RoomKey::new(2, 1);
     let key = PeerKey::new(1, 1);
     let (send, mut events) = tokio::sync::mpsc::channel(8);
@@ -339,6 +344,7 @@ async fn bidirectional_srtp_roaming_follows_selected_priority() {
         UdpSocket::bind(address(0)).await.unwrap(),
         UdpSocket::bind(address(0)).await.unwrap(),
     ];
+    let extra = UdpSocket::bind(address(0)).await.unwrap();
     let local = sockets[0].local_addr().unwrap();
     let mut client = Peer::new(key, false, false, Instant::now()).unwrap();
     client.add_host(local, false).unwrap();
@@ -360,14 +366,25 @@ async fn bidirectional_srtp_roaming_follows_selected_priority() {
     client.accept(&answer).unwrap();
     let (up, input, _) = edge(&mut client, mid);
     let mut buf = [[0; 2048]; 3];
-    // Original host, lower-priority rebinding (host still selected),
-    // then a third, higher-priority nomination which wins immediately.
+    // Original host, two concurrent lower-priority nominations (host
+    // still selected), then a higher-priority nomination that wins.
     for (idx, priority, expected) in [(0, 0, 0), (1, 100, 0), (2, 2_130_706_431, 2)] {
         let socket = &sockets[idx];
         let value = 1 + idx as u8;
         if idx != 0 {
             let request = check_priority(&offer, &answer, true, true, priority);
             socket.send_to(&request, mux.addr()).await.unwrap();
+            if idx == 1 {
+                let other = check_priority(&offer, &answer, true, true, 101);
+                extra.send_to(&other, mux.addr()).await.unwrap();
+                let n = tokio::time::timeout(Duration::from_secs(2), extra.recv(&mut buf[idx]))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(StunMessage::parse(&buf[idx][..n])
+                    .unwrap()
+                    .is_successful_binding_response());
+            }
             let n = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf[idx]))
                 .await
                 .unwrap()
@@ -555,4 +572,125 @@ fn late_downlink_packet_does_not_rewind_red_history() {
         }
     }
     assert_eq!(seq, [(1, false), (2, false), (3, true), (4, false)]);
+}
+
+// A complete H.264 STAP-A access unit. SPS, PPS and one flat 16x16
+// I_16x16 IDR with no residual, alternating idr_pic_id between 0 and 1.
+fn video_frame(n: u8) -> [u8; 22] {
+    let [a, b, c] = if n.is_multiple_of(2) {
+        [0x42, 0x22, 0x78]
+    } else {
+        [0x20, 0x88, 0x9e]
+    };
+    [
+        0x78, 0, 6, 0x67, 0x42, 0xe0, 0x1f, 0xda, 0x79, 0, 4, 0x68, 0xce, 0x31, 0xb2, 0, 5, 0x65,
+        0xb8, a, b, c,
+    ]
+}
+
+// Drop one encrypted primary and drive both peers, including RTCP. A repair
+// counts only if the receiver authenticates it and restores the original RTP.
+fn recover_video_loss(a: &mut Peer, b: &mut Peer, mid: Mid, rtx: u32, base: u8) -> u16 {
+    let (e, rewrite, _) = codec_edge(a, mid, CodecKind::H264);
+    let lost = base + 9;
+    let mut dropped = false;
+    let mut repair = None;
+    let mut received = Vec::new();
+    let start = Instant::now();
+    let mut sent = 0;
+    while start.elapsed() < Duration::from_secs(3) {
+        if sent < 12 {
+            sent += 1;
+            let n = base + sent;
+            let packet = IngressPacketRef {
+                room: RoomKey::new(0, 1),
+                publisher: PeerKey::new(4, 1),
+                track: TrackKey::new(2, 1),
+                kind: MediaKind::Camera,
+                codec: CodecKind::H264,
+                layer: None,
+                scope: &VoiceScope::Public,
+                scope_epoch: ScopeEpoch(2),
+                header: RtpHeaderMeta {
+                    pt: e.dst_pt,
+                    seq_no: n.into(),
+                    rtp_timestamp: u32::from(n) * 3000,
+                    marker: true,
+                    ..Default::default()
+                },
+                video_meta: None,
+                payload: &video_frame(n),
+                arrival: Tick::ZERO,
+            };
+            assert_eq!(a.try_send(&e, &packet, rewrite), SendOutcome::Queued);
+        }
+        let now = Instant::now();
+        if a.deadline() <= now {
+            a.timeout(now).unwrap();
+        }
+        while let Some(tx) = a.transmit(Instant::now()) {
+            let data = &tx.contents;
+            if data.len() >= 12 && data[0] >> 6 == 2 && !(192..=223).contains(&data[1]) {
+                let id = u32::from_be_bytes(data[8..12].try_into().unwrap());
+                let seq = u16::from_be_bytes([data[2], data[3]]);
+                if id == e.dst_ssrc && seq == u16::from(lost) {
+                    dropped = true;
+                    continue;
+                }
+                if id == rtx && data[0] & 32 == 0 {
+                    repair = Some(seq);
+                }
+            }
+            b.receive(Instant::now(), tx.proto, tx.source, tx.destination, data)
+                .unwrap();
+        }
+        transfer(b, a, None);
+        while let Some(event) = b.event() {
+            if let PeerEvent::Media(packet) = event {
+                assert_eq!(packet.header.ssrc, e.dst_ssrc);
+                let seq = u8::try_from(packet.header.seq_no).unwrap();
+                assert_eq!(packet.header.rtp_timestamp, u32::from(seq) * 3000);
+                assert_eq!(packet.payload.as_ref(), video_frame(seq));
+                received.push(seq);
+            }
+        }
+        if received.len() == 12 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(dropped);
+    received.sort_unstable();
+    assert_eq!(received, (base + 1..=base + 12).collect::<Vec<_>>());
+    repair.expect("NACK must produce a repair on the negotiated RTX SSRC")
+}
+
+#[test]
+fn encrypted_nack_rtx_continues_after_unbind_and_two_renegotiations() {
+    let (mut a, mut b, _) = connected_pair(false);
+    let (video, offer) = a
+        .offer(Kind::Video, Direction::SendOnly, "camera".into())
+        .unwrap();
+    let rtx = attr(&offer, "a=ssrc-group:FID ")
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    a.accept(&b.answer(&offer).unwrap()).unwrap();
+    let first = recover_video_loss(&mut a, &mut b, video, rtx, 0);
+    a.unbind(DownlinkKey::new(a.key(), 0, 1));
+    for name in ["mic2", "mic3"] {
+        let (_, offer) = a
+            .offer(Kind::Audio, Direction::SendOnly, name.into())
+            .unwrap();
+        a.accept(&b.answer(&offer).unwrap()).unwrap();
+    }
+    let second = recover_video_loss(&mut a, &mut b, video, rtx, 12);
+    // Pacer padding shares the RTX sequence space, including probes discarded
+    // while the slot was unbound. Both repairs must be close and forward.
+    assert!(
+        (1..=64).contains(&second.wrapping_sub(first)),
+        "{first} -> {second}"
+    );
 }

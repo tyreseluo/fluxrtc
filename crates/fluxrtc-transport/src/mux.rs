@@ -32,18 +32,53 @@ use tokio::{
 };
 
 type Tuple = (Protocol, SocketAddr);
+// A queued frame must not keep its own channel or registration alive.
+struct TcpLease {
+    paths: std::sync::Weak<ArcSwap<Consent>>,
+    writer: mpsc::WeakSender<Frame>,
+    addr: SocketAddr,
+    until: Instant,
+}
+impl TcpLease {
+    fn new(paths: &SharedPaths, writer: &Writer, path: Path) -> Self {
+        Self {
+            paths: Arc::downgrade(paths),
+            writer: writer.downgrade(),
+            addr: path.addr.1,
+            until: path.until,
+        }
+    }
+    fn valid(&self) -> bool {
+        let Some(shared) = self.paths.upgrade() else {
+            return false;
+        };
+        let paths = shared.load();
+        let now = Instant::now();
+        now < self.until
+            && paths.allows((Protocol::Tcp, self.addr), now)
+            && paths.writers.get(&self.addr).is_some_and(|w| {
+                self.writer
+                    .upgrade()
+                    .is_some_and(|live| live.same_channel(w))
+            })
+    }
+}
 struct Frame {
     data: Vec<u8>,
     grant: Option<Grant>,
+    // UDP is checked on its shard. STUN replies can precede nomination.
+    path: Option<TcpLease>,
 }
 impl Frame {
     fn valid(&self) -> bool {
         self.grant.as_ref().is_none_or(Grant::valid)
+            && self.path.as_ref().is_none_or(TcpLease::valid)
     }
 }
 type Writer = mpsc::Sender<Frame>;
 type SharedPaths = Arc<ArcSwap<Consent>>;
 type Command = Box<dyn FnOnce(&mut Shard) + Send>;
+const MAX_CANDIDATES: usize = 4;
 const GRACE: Duration = Duration::from_secs(10);
 const CONSENT: Duration = Duration::from_secs(30);
 
@@ -146,16 +181,16 @@ impl Routes {
         }
         // A previously expired tuple may already have been claimed by
         // another owner. Never republish it while refreshing a different path.
-        for path in [&mut next.current, &mut next.previous] {
-            if let Some(p) = path {
-                if let std::collections::hash_map::Entry::Vacant(entry) = self.tuples.entry(p.addr)
-                {
-                    entry.insert((owner, p.until));
-                } else {
-                    *path = None;
-                }
+        let mut publish = |p: &Path| {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.tuples.entry(p.addr) {
+                entry.insert((owner, p.until));
+                true
+            } else {
+                false
             }
-        }
+        };
+        next.selected = next.selected.filter(&mut publish);
+        next.candidates.retain(publish);
         let mut writers = std::mem::take(&mut next.writers);
         writers.retain(|addr, _| next.paths().any(|p| p.addr == (Protocol::Tcp, *addr)));
         next.writers = writers;
@@ -478,46 +513,66 @@ struct Path {
 }
 #[derive(Default, Clone)]
 struct Consent {
-    current: Option<Path>,
-    previous: Option<Path>,
+    // Only an observed non-STUN transmit selects a path. Nominations
+    // cannot evict it before its own consent expires.
+    selected: Option<Path>,
+    candidates: VecDeque<Path>,
     writers: HashMap<SocketAddr, Writer>,
 }
 impl Consent {
-    fn paths(&self) -> impl Iterator<Item = Path> {
-        [self.current, self.previous].into_iter().flatten()
+    fn paths(&self) -> impl Iterator<Item = Path> + '_ {
+        self.selected
+            .into_iter()
+            .chain(self.candidates.iter().copied())
+    }
+    fn path(&self, addr: Tuple, now: Instant) -> Option<Path> {
+        self.paths().find(|p| p.addr == addr && p.until > now)
+    }
+    fn allows(&self, addr: Tuple, now: Instant) -> bool {
+        self.path(addr, now).is_some()
+    }
+    fn prune(&mut self, now: Instant) {
+        self.selected = self.selected.filter(|p| p.until > now);
+        self.candidates.retain(|p| p.until > now);
+    }
+    fn shorten_candidates(&mut self, now: Instant) {
+        for candidate in &mut self.candidates {
+            candidate.until = candidate.until.min(now + GRACE);
+        }
     }
     fn refresh(&mut self, addr: Tuple, nom: bool, now: Instant) -> bool {
+        self.prune(now);
         let path = Path {
             addr,
             consent: now + CONSENT,
             until: now + CONSENT,
         };
-        if self.current.is_some_and(|p| p.addr == addr) {
-            self.current = Some(path)
-        } else if nom {
-            self.previous = self.current.replace(path).map(|mut p| {
-                p.until = p.consent.min(now + GRACE);
-                p
-            });
-        } else {
+        if self.selected.is_some_and(|p| p.addr == addr) {
+            self.selected = Some(path);
+            return true;
+        }
+        if let Some(i) = self.candidates.iter().position(|p| p.addr == addr) {
+            self.candidates.remove(i);
+        } else if !nom {
             return false;
         }
+        self.shorten_candidates(now);
+        self.candidates.push_front(path);
+        self.candidates.truncate(MAX_CANDIDATES);
         true
     }
-    fn allows(&self, addr: Tuple, now: Instant) -> bool {
-        self.paths().any(|p| p.addr == addr && p.until > now)
-    }
-    // A nomination is provisional: the ICE agent may keep transmitting on
-    // the higher-priority path. Selection never extends consent itself.
+    // Promotion restores the original consent deadline, never a fresh lease.
     fn select(&mut self, addr: Tuple, now: Instant) -> bool {
-        let Some(mut path) = self.previous.filter(|p| p.addr == addr && p.until > now) else {
+        self.prune(now);
+        let Some(i) = self.candidates.iter().position(|p| p.addr == addr) else {
             return false;
         };
+        let mut path = self.candidates.remove(i).unwrap();
         path.until = path.consent;
-        self.previous = self.current.replace(path).map(|mut p| {
-            p.until = p.consent.min(now + GRACE);
-            p
-        });
+        if let Some(old) = self.selected.replace(path) {
+            self.candidates.push_front(old);
+        }
+        self.shorten_candidates(now);
         true
     }
 }
@@ -692,28 +747,27 @@ impl Shard {
         };
         let now = Instant::now();
         let paths = m.consent.load();
-        let mut reported = false;
+        let mut transmitting = None;
         for _ in 0..BURST {
             let Some(Pending { tx, grant }) = m.peer.next_pending(now) else {
                 break;
             };
             let dest = (tx.proto, tx.destination);
             let stun = tx.contents.starts_with(&[1, 1]) || tx.contents.starts_with(&[1, 17]);
-            if !stun {
-                if !paths.allows(dest, now) {
+            let path = if stun {
+                None
+            } else {
+                let Some(path) = paths.path(dest, now) else {
                     self.dropped.0 += 1;
                     continue;
-                }
-                if !reported && paths.previous.is_some_and(|p| p.addr == dest) {
-                    reported = self
-                        .routes
-                        .try_send(Route::Selected(owner, dest, now))
-                        .is_ok();
-                }
-            }
-            let frame = Frame {
+                };
+                transmitting = Some(dest);
+                Some(path)
+            };
+            let mut frame = Frame {
                 data: tx.contents.into(),
                 grant,
+                path: None,
             };
             if tx.proto == Protocol::Tcp {
                 let writer = if stun {
@@ -722,7 +776,12 @@ impl Shard {
                     None
                 }
                 .or_else(|| paths.writers.get(&tx.destination));
-                if !writer.is_some_and(|w| w.try_send(frame).is_ok()) {
+                let Some(writer) = writer else {
+                    self.dropped.0 += 1;
+                    continue;
+                };
+                frame.path = path.map(|p| TcpLease::new(&m.consent, writer, p));
+                if writer.try_send(frame).is_err() {
                     self.dropped.0 += 1
                 }
             } else if let Err(e) = self.socket.try_send_to(&frame.data, tx.destination) {
@@ -737,6 +796,11 @@ impl Shard {
                 }
                 self.dropped.0 += 1;
             }
+        }
+        if let Some(dest) =
+            transmitting.filter(|&addr| paths.selected.is_none_or(|p| p.addr != addr))
+        {
+            let _ = self.routes.try_send(Route::Selected(owner, dest, now));
         }
         if m.peer.queue_empty() {
             m.probes.clear()
@@ -916,11 +980,13 @@ mod tests {
         tx.try_send(Frame {
             data: vec![1, 2, 3],
             grant: None,
+            path: None,
         })
         .unwrap();
         tx.try_send(Frame {
             data: vec![9; 65535],
             grant: None,
+            path: None,
         })
         .unwrap();
         drop(tx);
@@ -999,6 +1065,7 @@ mod tests {
                 break Frame {
                     data: tx.contents.into(),
                     grant,
+                    path: None,
                 };
             }
         };
@@ -1151,5 +1218,113 @@ mod tests {
         routes.apply(Route::Verified(first, b, false, later, None));
         assert_eq!(routes.lookup(a, later), Some(other));
         assert_eq!(routes.lookup(b, later), Some(first));
+    }
+
+    #[test]
+    fn selected_path_is_outside_bounded_nomination_history() {
+        let now = Instant::now();
+        let owner = Owner {
+            shard: 0,
+            peer: PeerKey::new(1, 1),
+        };
+        let paths = SharedPaths::default();
+        let mut routes = Routes::default();
+        let addr = |port| (Protocol::Udp, crate::tests::address(port));
+        routes.apply(Route::Register(owner, "host".into(), paths.clone()));
+        routes.apply(Route::Verified(owner, addr(9000), true, now, None));
+        routes.apply(Route::Selected(owner, addr(9000), now));
+        for port in 9001..=9010 {
+            routes.apply(Route::Verified(owner, addr(port), true, now, None));
+        }
+        assert_eq!(routes.tuples.len(), 1 + MAX_CANDIDATES);
+        assert_eq!(routes.lookup(addr(9001), now), None);
+        assert_eq!(paths.load().selected.unwrap().addr, addr(9000));
+        assert_eq!(routes.lookup(addr(9000), now + GRACE), Some(owner));
+        assert_eq!(routes.lookup(addr(9000), now + CONSENT), None);
+        let switched = now + GRACE;
+        routes.apply(Route::Selected(owner, addr(9010), switched));
+        assert_eq!(paths.load().selected.unwrap().addr, addr(9010));
+        assert_eq!(routes.lookup(addr(9000), switched + GRACE), None);
+    }
+
+    // Use a one-byte socket so we can suspend the writer before the length
+    // prefix or halfway through it, independently of downlink revocation.
+    async fn blocked_tcp_path(expire: bool, partial: bool) {
+        use std::future::Future;
+        use tokio::io::{duplex, AsyncWriteExt};
+        let owner = Owner {
+            shard: 0,
+            peer: PeerKey::new(1, 1),
+        };
+        let addr = (Protocol::Tcp, crate::tests::address(9876));
+        let paths = SharedPaths::default();
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut routes = Routes::default();
+        routes.apply(Route::Register(owner, "host".into(), paths.clone()));
+        let now = Instant::now();
+        let verified = if expire {
+            now - CONSENT + Duration::from_millis(80)
+        } else {
+            now
+        };
+        routes.apply(Route::Verified(
+            owner,
+            addr,
+            true,
+            verified,
+            Some(tx.clone()),
+        ));
+        let path = paths.load().path(addr, now).unwrap();
+        let grant = Grant::new();
+        let frame = Frame {
+            data: vec![1, 2, 3],
+            grant: Some(grant.clone()),
+            path: Some(TcpLease::new(&paths, &tx, path)),
+        };
+        assert!(frame.valid());
+        tx.try_send(frame).unwrap();
+        rx.close();
+        let (mut out, mut sink) = duplex(1);
+        if !partial {
+            out.write_all(&[9]).await.unwrap();
+        }
+        let mut writer = std::pin::pin!(write_frames(out, rx));
+        std::future::poll_fn(|cx| {
+            assert!(writer.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        if expire {
+            sleep_until(path.until.into()).await;
+            assert!(!paths.load().allows(addr, Instant::now()));
+        } else {
+            let (replacement, _rx) = mpsc::channel(1);
+            routes.apply(Route::Verified(
+                owner,
+                addr,
+                true,
+                Instant::now(),
+                Some(replacement),
+            ));
+            assert!(paths.load().allows(addr, Instant::now()));
+            assert!(!paths.load().writers[&addr.1].same_channel(&tx));
+        }
+        assert!(grant.valid());
+        assert_eq!(sink.read_u8().await.unwrap(), if partial { 0 } else { 9 });
+        let result = timeout(Duration::from_secs(1), writer).await.unwrap();
+        assert_eq!(result.is_err(), partial);
+        assert_eq!(sink.read(&mut [0; 8]).await.unwrap(), 0);
+    }
+    #[tokio::test]
+    async fn tcp_consent_expires_while_writable_is_pending() {
+        blocked_tcp_path(true, false).await;
+    }
+    #[tokio::test]
+    async fn tcp_replaced_connection_discards_full_frame() {
+        blocked_tcp_path(false, false).await;
+    }
+    #[tokio::test]
+    async fn tcp_replaced_connection_closes_partial_frame() {
+        blocked_tcp_path(false, true).await;
     }
 }
