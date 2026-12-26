@@ -1,4 +1,4 @@
-//! Single socket owner classifies by ICE ufrag or consented tuple. Room-affine
+//! A single dispatcher classifies by ICE ufrag or consented tuple. Room-affine
 //! workers own all Rtc instances, clocks, and forwarding state. Control closures
 //! and the event handler execute on the owning shard and must never block.
 use crate::{
@@ -9,6 +9,7 @@ use crate::{
     spsc,
     timers::Timers,
     turn::{TurnConfig, TurnService},
+    udp::{bind_socket, UdpSockets},
 };
 use arc_swap::ArcSwap;
 use fluxrtc_proto::{
@@ -31,7 +32,7 @@ use tokio::{
     time::{sleep_until, timeout},
 };
 
-/// Wildcard listeners with independent public ICE candidates. Ports of zero
+/// Per-interface UDP and wildcard TCP listeners with independent public ICE candidates. Ports of zero
 /// request distinct ephemeral ports. Use the same nonzero port for both to
 /// explicitly share a port number. Address order determines [Mux::addr].
 #[derive(Clone, Debug)]
@@ -66,31 +67,10 @@ pub(crate) fn wildcard(ips: &[IpAddr]) -> IpAddr {
     }
 }
 
-pub(crate) fn bind_socket(addr: SocketAddr, kind: socket2::Type) -> io::Result<socket2::Socket> {
-    let sock_addr = socket2::SockAddr::from(addr);
-    let socket = socket2::Socket::new(sock_addr.domain(), kind, None)?;
-    if addr.is_ipv6() && addr.ip().is_unspecified() {
-        socket.set_only_v6(false)?;
-    }
-    socket.set_nonblocking(true)?;
-    // Kernel limits vary (notably on macOS). Retain the OS buffer if capped.
-    let _ = socket.set_recv_buffer_size(4 << 20);
-    let _ = socket.set_send_buffer_size(4 << 20);
-    socket.bind(&sock_addr)?;
-    Ok(socket)
-}
-
 pub(crate) fn normalized(addr: SocketAddr) -> SocketAddr {
     match addr.ip().to_canonical() {
         IpAddr::V4(ip) => SocketAddr::new(ip.into(), addr.port()),
         IpAddr::V6(_) => addr, // preserve the IPv6 scope ID
-    }
-}
-
-pub(crate) fn wire(addr: SocketAddr, dual: bool) -> SocketAddr {
-    match (addr.ip(), dual) {
-        (IpAddr::V4(ip), true) => SocketAddr::new(ip.to_ipv6_mapped().into(), addr.port()),
-        _ => addr,
     }
 }
 
@@ -116,25 +96,29 @@ pub(crate) fn local_ip(ips: &[IpAddr], remote: IpAddr) -> Option<IpAddr> {
 }
 
 impl MuxConfig {
-    fn destination(&self, source: Tuple, local: Option<IpAddr>) -> Option<SocketAddr> {
-        let ip = local
-            .filter(|ip| self.advertised_ips.contains(ip))
-            .or_else(|| local_ip(&self.advertised_ips, source.1.ip()))?;
-        let port = if source.0 == Protocol::Tcp {
-            self.tcp_port
+    fn tcp_destination(&self, remote: SocketAddr, local: IpAddr) -> Option<SocketAddr> {
+        let ip = if self.advertised_ips.contains(&local) {
+            local
         } else {
-            self.udp_port
+            local_ip(&self.advertised_ips, remote.ip())?
         };
-        Some(SocketAddr::new(ip, port))
+        Some(SocketAddr::new(ip, self.tcp_port))
     }
 }
 
-type Tuple = (Protocol, SocketAddr);
+// Both endpoints participate in ICE consent, provisional handshakes,
+// scheduling and connection identity. A remote may probe many local NICs.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct Tuple {
+    proto: Protocol,
+    remote: SocketAddr,
+    local: SocketAddr,
+}
 // A queued frame must not keep its own channel or registration alive.
 struct TcpLease {
     paths: std::sync::Weak<ArcSwap<Consent>>,
     writer: mpsc::WeakSender<Frame>,
-    addr: SocketAddr,
+    addr: Tuple,
     until: Instant,
 }
 impl TcpLease {
@@ -142,7 +126,7 @@ impl TcpLease {
         Self {
             paths: Arc::downgrade(paths),
             writer: writer.downgrade(),
-            addr: path.addr.1,
+            addr: path.addr,
             until: path.until,
         }
     }
@@ -153,7 +137,7 @@ impl TcpLease {
         let paths = shared.load();
         let now = Instant::now();
         now < self.until
-            && paths.allows((Protocol::Tcp, self.addr), now)
+            && paths.allows(self.addr, now)
             && paths.writers.get(&self.addr).is_some_and(|w| {
                 self.writer
                     .upgrade()
@@ -244,12 +228,12 @@ impl Routes {
                         if !nom
                             && !p
                                 .writers
-                                .get(&addr.1)
+                                .get(&addr)
                                 .is_some_and(|live| live.same_channel(&w))
                         {
                             return false;
                         }
-                        p.writers.insert(addr.1, w);
+                        p.writers.insert(addr, w);
                     }
                     true
                 })
@@ -291,7 +275,7 @@ impl Routes {
         next.selected = next.selected.filter(&mut publish);
         next.candidates.retain(publish);
         let mut writers = std::mem::take(&mut next.writers);
-        writers.retain(|addr, _| next.paths().any(|p| p.addr == (Protocol::Tcp, *addr)));
+        writers.retain(|addr, _| next.paths().any(|p| p.addr == *addr));
         next.writers = writers;
         shared.store(Arc::new(next));
     }
@@ -300,7 +284,6 @@ impl Routes {
 struct Datagram {
     peer: PeerKey,
     source: Tuple,
-    local: Option<IpAddr>,
     check: Option<Check>,
     at: Instant,
     bytes: PacketLease,
@@ -328,7 +311,7 @@ struct Handshake {
     owner: Owner,
     since: Instant,
     writer: Option<Writer>,
-    records: Vec<(Instant, Option<IpAddr>, Vec<u8>)>,
+    records: Vec<(Instant, Vec<u8>)>,
     bytes: usize,
 }
 
@@ -350,20 +333,18 @@ impl Inlet {
         peer: PeerKey,
         source: Tuple,
         bytes: &[u8],
-        tcp: Option<(IpAddr, Writer)>,
+        writer: Option<Writer>,
         at: Instant,
         check: Option<Check>,
     ) -> bool {
         let Ok(bytes) = self.arena.store(bytes) else {
             return false;
         };
-        let (local, writer) = tcp.unzip();
         if self
             .queue
             .try_push(Incoming::Packet(Datagram {
                 peer,
                 source,
-                local,
                 check,
                 at,
                 bytes,
@@ -385,9 +366,9 @@ struct Dispatcher {
 impl Dispatcher {
     fn routed(&self, addr: Tuple, at: Instant, writer: Option<&Writer>) -> Option<Owner> {
         let owner = self.routes.lookup(addr, at)?;
-        if addr.0 == Protocol::Tcp {
+        if addr.proto == Protocol::Tcp {
             let paths = self.routes.owners.get(&owner)?.1.load();
-            if writer.is_none() || !same_writer(paths.writers.get(&addr.1), writer) {
+            if writer.is_none() || !same_writer(paths.writers.get(&addr), writer) {
                 return None;
             }
         }
@@ -449,15 +430,8 @@ impl Dispatcher {
                 {
                     return;
                 }
-                for (received, local, bytes) in p.records {
-                    if !inlet.deliver(
-                        owner.peer,
-                        addr,
-                        &bytes,
-                        local.zip(writer.clone()),
-                        received,
-                        None,
-                    ) {
+                for (received, bytes) in p.records {
+                    if !inlet.deliver(owner.peer, addr, &bytes, writer.clone(), received, None) {
                         break;
                     }
                 }
@@ -465,9 +439,8 @@ impl Dispatcher {
             other => self.routes.apply(other),
         }
     }
-    fn dispatch(&mut self, source: Tuple, bytes: &[u8], tcp: Option<(IpAddr, Writer)>) {
+    fn dispatch(&mut self, source: Tuple, bytes: &[u8], writer: Option<Writer>) {
         let at = Instant::now();
-        let writer = tcp.as_ref().map(|(_, w)| w);
         if bytes.starts_with(&[0, 1]) {
             let Ok(msg) = StunMessage::parse(bytes) else {
                 return;
@@ -478,17 +451,23 @@ impl Dispatcher {
             let Some(&owner) = self.routes.ice.get(local) else {
                 return;
             };
-            let routed = self.routed(source, at, writer);
+            let routed = self.routed(source, at, writer.as_ref());
             if self.pending.get(&source).is_some_and(|p| {
                 p.owner != owner
                     || p.since + HANDSHAKE_TTL <= at
-                    || !same_writer(p.writer.as_ref(), writer)
+                    || !same_writer(p.writer.as_ref(), writer.as_ref())
             }) {
                 self.pending.remove(&source);
             }
             let check = Some((msg.trans_id(), msg.use_candidate()));
-            if !self.inlets[owner.shard].deliver(owner.peer, source, bytes, tcp.clone(), at, check)
-            {
+            if !self.inlets[owner.shard].deliver(
+                owner.peer,
+                source,
+                bytes,
+                writer.clone(),
+                at,
+                check,
+            ) {
                 self.pending.remove(&source);
                 return;
             }
@@ -496,35 +475,37 @@ impl Dispatcher {
                 self.pending.entry(source).or_insert_with(|| Handshake {
                     owner,
                     since: at,
-                    writer: tcp.map(|(_, w)| w),
+                    writer,
                     records: Vec::new(),
                     bytes: 0,
                 });
             }
-        } else if let Some(owner) = self.routed(source, at, writer) {
-            self.inlets[owner.shard].deliver(owner.peer, source, bytes, tcp, at, None);
+        } else if let Some(owner) = self.routed(source, at, writer.as_ref()) {
+            self.inlets[owner.shard].deliver(owner.peer, source, bytes, writer, at, None);
         } else if dtls(bytes) {
             let Some(p) = self.pending.get_mut(&source) else {
                 return;
             };
             if at < p.since + HANDSHAKE_TTL
-                && same_writer(p.writer.as_ref(), writer)
+                && same_writer(p.writer.as_ref(), writer.as_ref())
                 && p.records.len() < FLIGHT_PACKETS
                 && p.bytes + bytes.len() <= FLIGHT_BYTES
             {
                 p.bytes += bytes.len();
-                p.records.push((at, tcp.map(|(ip, _)| ip), bytes.to_vec()));
+                p.records.push((at, bytes.to_vec()));
             }
         }
     }
     async fn run(
         mut self,
-        socket: Arc<UdpSocket>,
+        sockets: Arc<UdpSockets>,
+        config: Arc<MuxConfig>,
         listener: TcpListener,
         mut routes: mpsc::Receiver<Route>,
     ) {
         let mut buf = vec![0; 65536];
         let mut streams = JoinSet::new();
+        let mut cursor = 0;
         let mut expiry = None;
         let (tx, mut frames) = mpsc::channel::<TcpPacket>(256);
         loop {
@@ -545,8 +526,8 @@ impl Dispatcher {
                     Some(c) => self.apply(c),
                     None => return,
                 },
-                result = socket.readable() => {
-                    if result.is_err() { return }
+                result = sockets.readable(&mut cursor) => {
+                    let Ok(endpoint) = result else { return };
                     // An answered ICE check and its first DTLS datagram can
                     // wake this task together. Install the route first.
                     for _ in 0..BURST {
@@ -554,8 +535,8 @@ impl Dispatcher {
                         self.apply(c);
                     }
                     for _ in 0..BURST {
-                        let Ok((n, src)) = socket.try_recv_from(&mut buf) else { break };
-                        self.dispatch((Protocol::Udp, normalized(src)), &buf[..n], None);
+                        let Ok((n, remote, local)) = sockets.recv(endpoint, &mut buf) else { break };
+                        self.dispatch(Tuple { proto: Protocol::Udp, remote, local }, &buf[..n], None);
                     }
                 }
                 Ok((stream, addr)) = listener.accept(), if streams.len() < 1024 => {
@@ -563,7 +544,9 @@ impl Dispatcher {
                 }
                 Some(_) = streams.join_next(), if !streams.is_empty() => {}
                 Some((addr, local, bytes, writer)) = frames.recv() => {
-                    self.dispatch((Protocol::Tcp, addr), &bytes, Some((local, writer)));
+                    if let Some(local) = config.tcp_destination(addr, local) {
+                        self.dispatch(Tuple { proto: Protocol::Tcp, remote: addr, local }, &bytes, Some(writer));
+                    }
                 }
             }
         }
@@ -644,7 +627,6 @@ async fn write_frames(
 
 pub struct Mux {
     config: Arc<MuxConfig>,
-    bind_ip: IpAddr,
     commands: Vec<mpsc::Sender<Command>>,
     updates: mpsc::Sender<Route>,
     _tasks: JoinSet<()>,
@@ -676,8 +658,11 @@ impl Mux {
         if !(1..=256).contains(&count) || addr.ip().is_unspecified() {
             return Err(invalid("expected advertised address and 1..=256 shards"));
         }
-        let socket = UdpSocket::from_std(bind_socket(addr, socket2::Type::DGRAM)?.into())?;
-        let listener = TcpListener::bind(socket.local_addr()?).await?;
+        let addr = normalized(addr);
+        let socket = UdpSockets::single(addr)?;
+        let mut tcp = addr;
+        tcp.set_port(socket.port);
+        let listener = TcpListener::bind(tcp).await?;
         let config = MuxConfig {
             udp_port: addr.port(),
             tcp_port: addr.port(),
@@ -687,7 +672,7 @@ impl Mux {
         Self::start(config, socket, listener, factory)
     }
 
-    /// Listen on all interfaces and advertise only the configured ICE addresses.
+    /// Bind the configured UDP addresses, with wildcard fallback for cloud NAT.
     pub async fn bind_config(
         config: MuxConfig,
         handler: impl Fn(&mut Shard, RoomKey, PeerKey, PeerEvent) + Send + Sync + 'static,
@@ -713,13 +698,9 @@ impl Mux {
         }
         normalize_ips(&mut config.advertised_ips)?;
         let ip = wildcard(&config.advertised_ips);
-        let udp = || {
-            UdpSocket::from_std(
-                bind_socket((ip, config.udp_port).into(), socket2::Type::DGRAM)?.into(),
-            )
-        };
+        let udp = || UdpSockets::bind(&config.advertised_ips, config.udp_port);
         let tcp = || {
-            let s = bind_socket((ip, config.tcp_port).into(), socket2::Type::STREAM)?;
+            let s = bind_socket((ip, config.tcp_port).into(), socket2::Type::STREAM, false)?;
             s.listen(128)?;
             TcpListener::from_std(s.into())
         };
@@ -727,7 +708,7 @@ impl Mux {
         let mut listener = tcp()?;
         // UDP and TCP ephemeral ranges can overlap. Keep the first socket
         // alive during retry so the OS cannot allocate the same port.
-        if socket.local_addr()?.port() == listener.local_addr()?.port() {
+        if socket.port == listener.local_addr()?.port() {
             if config.tcp_port == 0 {
                 listener = tcp()?;
             } else if config.udp_port == 0 {
@@ -739,15 +720,14 @@ impl Mux {
 
     fn start<H>(
         mut config: MuxConfig,
-        udp: UdpSocket,
+        udp: UdpSockets,
         listener: TcpListener,
         mut factory: impl FnMut(usize) -> H,
     ) -> io::Result<Self>
     where
         H: FnMut(&mut Shard, RoomKey, PeerKey, PeerEvent) + Send + 'static,
     {
-        let bound = udp.local_addr()?;
-        config.udp_port = bound.port();
+        config.udp_port = udp.port;
         config.tcp_port = listener.local_addr()?.port();
         let count = config.shards;
         let config = Arc::new(config);
@@ -769,8 +749,7 @@ impl Mux {
             let worker = Shard {
                 index,
                 config: config.clone(),
-                dual: bound.is_ipv6(),
-                socket: socket.clone(),
+                sockets: socket.clone(),
                 routes: updates.clone(),
                 timers: Timers::default(),
                 peers: HashMap::new(),
@@ -790,11 +769,10 @@ impl Mux {
                 routes: Routes::default(),
                 inlets,
             }
-            .run(socket, listener, rx),
+            .run(socket, config.clone(), listener, rx),
         );
         Ok(Self {
             config,
-            bind_ip: bound.ip(),
             commands,
             updates,
             _tasks: tasks,
@@ -815,7 +793,7 @@ impl Mux {
     }
     pub async fn turn(&self, port: u16, secret: String) -> io::Result<TurnService> {
         TurnService::bind(
-            self.bind_ip,
+            wildcard(self.advertised_ips()),
             TurnConfig {
                 advertised_ips: self.advertised_ips().to_vec(),
                 udp_mux_port: self.udp_port(),
@@ -864,7 +842,7 @@ struct Consent {
     // cannot evict it before its own consent expires.
     selected: Option<Path>,
     candidates: VecDeque<Path>,
-    writers: HashMap<SocketAddr, Writer>,
+    writers: HashMap<Tuple, Writer>,
 }
 impl Consent {
     fn paths(&self) -> impl Iterator<Item = Path> + '_ {
@@ -880,7 +858,7 @@ impl Consent {
     }
     fn matches(&self, addr: Tuple, now: Instant, writer: Option<&Writer>) -> bool {
         self.allows(addr, now)
-            && (addr.0 != Protocol::Tcp || same_writer(self.writers.get(&addr.1), writer))
+            && (addr.proto != Protocol::Tcp || same_writer(self.writers.get(&addr), writer))
     }
     fn prune(&mut self, now: Instant) {
         self.selected = self.selected.filter(|p| p.until > now);
@@ -966,19 +944,19 @@ struct Member {
     consent: SharedPaths,
     frag: String,
     // Only STUN replies may use provisional writers. Media uses registered paths.
-    probes: HashMap<SocketAddr, Writer>,
+    probes: HashMap<Tuple, Writer>,
 }
 struct Blocked {
     key: PeerKey,
-    dst: SocketAddr,
+    dst: Tuple,
+    socket: Arc<UdpSocket>,
     frame: Frame,
     at: Instant,
 }
 pub struct Shard {
     pub index: usize,
     config: Arc<MuxConfig>,
-    dual: bool,
-    socket: Arc<UdpSocket>,
+    sockets: Arc<UdpSockets>,
     routes: mpsc::Sender<Route>,
     timers: Timers,
     peers: HashMap<PeerKey, Member>,
@@ -1084,24 +1062,17 @@ impl Shard {
         let Some(member) = self.peers.get_mut(&d.peer) else {
             return;
         };
-        let Some(destination) = self.config.destination(d.source, d.local) else {
-            if d.check.is_some() {
-                let _ = self.routes.try_send(Route::Rejected(owner, d.source, d.at));
-            }
-            return;
-        };
-        let (proto, source) = d.source;
         if let Ok(Some(nom)) = member.peer.receive_routed(
             Instant::now(),
-            proto,
-            source,
-            destination,
+            d.source.proto,
+            d.source.remote,
+            d.source.local,
             &d.bytes,
             d.check,
         ) {
             if let Some(w) = d.writer.as_ref() {
                 if member.probes.len() < BURST {
-                    member.probes.insert(source, w.clone());
+                    member.probes.insert(d.source, w.clone());
                 }
             }
             // Simultaneous UDP and TCP checks must not evict one another.
@@ -1157,17 +1128,11 @@ impl Shard {
         if p.at.elapsed() > Duration::from_millis(100)
             || !p.frame.valid()
             || !self.peers.get(&p.key).is_some_and(|m| {
-                p.frame.data.starts_with(&[1, 1])
-                    || m.consent
-                        .load()
-                        .allows((Protocol::Udp, p.dst), Instant::now())
+                p.frame.data.starts_with(&[1, 1]) || m.consent.load().allows(p.dst, Instant::now())
             })
         {
             self.dropped.0 += 1;
-        } else if let Err(e) = self
-            .socket
-            .try_send_to(&p.frame.data, wire(p.dst, self.dual))
-        {
+        } else if let Err(e) = p.socket.try_send_to(&p.frame.data, p.dst.remote) {
             if e.kind() == io::ErrorKind::WouldBlock {
                 self.blocked = Some(p)
             } else {
@@ -1207,7 +1172,11 @@ impl Shard {
             let Some(Pending { tx, grant }) = staged.or_else(|| m.peer.next_pending(now)) else {
                 break;
             };
-            let dest = (tx.proto, tx.destination);
+            let dest = Tuple {
+                proto: tx.proto,
+                remote: tx.destination,
+                local: tx.source,
+            };
             let stun = tx.contents.starts_with(&[1, 1]) || tx.contents.starts_with(&[1, 17]);
             let path = if stun {
                 None
@@ -1241,12 +1210,8 @@ impl Shard {
                 path: None,
             };
             if tx.proto == Protocol::Tcp {
-                let writer = if stun {
-                    m.probes.get(&tx.destination)
-                } else {
-                    None
-                }
-                .or_else(|| paths.writers.get(&tx.destination));
+                let writer = if stun { m.probes.get(&dest) } else { None }
+                    .or_else(|| paths.writers.get(&dest));
                 let Some(writer) = writer else {
                     self.dropped.0 += 1;
                     continue;
@@ -1255,14 +1220,19 @@ impl Shard {
                 if writer.try_send(frame).is_err() {
                     self.dropped.0 += 1
                 }
-            } else if let Err(e) = self
-                .socket
-                .try_send_to(&frame.data, wire(tx.destination, self.dual))
-            {
+            } else {
+                let Some(socket) = self.sockets.source(dest.local) else {
+                    self.dropped.0 += 1;
+                    continue;
+                };
+                let Err(e) = socket.try_send_to(&frame.data, dest.remote) else {
+                    continue;
+                };
                 if e.kind() == io::ErrorKind::WouldBlock {
                     self.blocked = Some(Blocked {
                         key,
-                        dst: tx.destination,
+                        dst: dest,
+                        socket: socket.clone(),
                         frame,
                         at: now,
                     });
@@ -1304,7 +1274,7 @@ impl Shard {
                 _ = self.wake.notified() => {},
                 _ = sleep_until(deadline.into()) => {},
                 _ = tokio::task::yield_now(), if !self.ready.is_empty() && self.blocked.is_none() => {},
-                _ = self.socket.writable(), if self.blocked.is_some() => self.retry_udp(),
+                _ = async { self.blocked.as_ref().unwrap().socket.writable().await }, if self.blocked.is_some() => self.retry_udp(),
             }
             for i in 0..BURST {
                 let Some(d) = self.incoming.try_pop() else {
@@ -1436,6 +1406,14 @@ mod tests {
         pin::Pin,
         task::{Context, Poll},
     };
+    fn tuple(proto: Protocol, remote: SocketAddr) -> Tuple {
+        Tuple {
+            proto,
+            remote,
+            local: crate::tests::address(12001),
+        }
+    }
+
     fn handshake_fixture() -> (Dispatcher, spsc::Consumer<Incoming>, Owner, Vec<u8>) {
         let (queue, rx) = spsc::channel(512);
         let mut d = Dispatcher {
@@ -1468,7 +1446,7 @@ mod tests {
     #[test]
     fn nomination_releases_only_bounded_dtls_in_arrival_order() {
         let (mut d, mut rx, owner, check) = handshake_fixture();
-        let src = (Protocol::Udp, crate::tests::address(10001));
+        let src = tuple(Protocol::Udp, crate::tests::address(10001));
         d.dispatch(src, &[22, 0], None); // no pending check
         d.dispatch(src, &check, None);
         let Some(Incoming::Packet(request)) = rx.try_pop() else {
@@ -1499,17 +1477,47 @@ mod tests {
     }
 
     #[test]
+    fn udp_nomination_and_early_dtls_are_isolated_by_local_endpoint() {
+        let (mut d, mut rx, owner, check) = handshake_fixture();
+        let first = tuple(Protocol::Udp, crate::tests::address(10002));
+        let second = Tuple {
+            local: "192.168.2.188:12001".parse().unwrap(),
+            ..first
+        };
+        for (path, value) in [(first, 1), (second, 2)] {
+            d.dispatch(path, &check, None);
+            assert!(matches!(rx.try_pop(), Some(Incoming::Packet(_))));
+            d.dispatch(path, &[22, value], None);
+        }
+        assert_eq!(d.pending.len(), 2);
+        for (path, value) in [(second, 2), (first, 1)] {
+            d.apply(Route::Verified(owner, path, true, Instant::now(), None));
+            assert!(matches!(rx.try_pop(), Some(Incoming::Installed(_))));
+            let Some(Incoming::Packet(packet)) = rx.try_pop() else {
+                panic!()
+            };
+            assert_eq!(packet.source, path);
+            assert_eq!(&*packet.bytes, &[22, value]);
+            if path == second {
+                d.dispatch(first, &[128, 96], None);
+                assert!(rx.try_pop().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn provisional_tcp_records_are_bound_to_connection_and_local_ip() {
         let (mut d, mut rx, owner, check) = handshake_fixture();
-        let src = (Protocol::Tcp, crate::tests::address(10002));
+        let mut src = tuple(Protocol::Tcp, crate::tests::address(10002));
         let ip = "192.168.2.188".parse().unwrap();
+        src.local.set_ip(ip);
         let (a, _one) = mpsc::channel(4);
         let (b, _two) = mpsc::channel(4);
-        d.dispatch(src, &check, Some((ip, a.clone())));
-        d.dispatch(src, &[22, 1], Some((ip, a.clone())));
-        d.dispatch(src, &check, Some((ip, b.clone())));
-        d.dispatch(src, &[22, 2], Some((ip, a.clone())));
-        d.dispatch(src, &[22, 3], Some((ip, b.clone())));
+        d.dispatch(src, &check, Some(a.clone()));
+        d.dispatch(src, &[22, 1], Some(a.clone()));
+        d.dispatch(src, &check, Some(b.clone()));
+        d.dispatch(src, &[22, 2], Some(a.clone()));
+        d.dispatch(src, &[22, 3], Some(b.clone()));
         for _ in 0..2 {
             assert!(matches!(rx.try_pop(), Some(Incoming::Packet(_))));
         }
@@ -1524,17 +1532,17 @@ mod tests {
         let Some(Incoming::Packet(p)) = rx.try_pop() else {
             panic!()
         };
-        assert_eq!(p.local, Some(ip));
+        assert_eq!(p.source.local.ip(), ip);
         assert_eq!(&*p.bytes, &[22, 3]);
         assert!(p.writer.unwrap().same_channel(&b));
-        d.dispatch(src, &[22, 4], Some((ip, a)));
+        d.dispatch(src, &[22, 4], Some(a));
         assert!(rx.try_pop().is_none());
     }
 
     #[test]
     fn provisional_tuple_capacity_expiry_generation_conflict_and_forget() {
         let (mut d, mut rx, owner, check) = handshake_fixture();
-        let addr = |port| (Protocol::Udp, crate::tests::address(port));
+        let addr = |port| tuple(Protocol::Udp, crate::tests::address(port));
         for i in 1..=MAX_HANDSHAKES + 1 {
             d.dispatch(addr(i as u16), &check, None);
             assert!(matches!(rx.try_pop(), Some(Incoming::Packet(_))));
@@ -1575,7 +1583,11 @@ mod tests {
                 .offer(MediaKind::Audio, Direction::SendOnly, "mic".into())
                 .unwrap();
             let answer = s.with_peer(owner.peer, |p| p.answer(&offer)).unwrap();
-            let src = (Protocol::Udp, address(12003));
+            let src = Tuple {
+                proto: Protocol::Udp,
+                remote: address(12003),
+                local: address(s.config.udp_port),
+            };
             for good in [false, true] {
                 dispatcher.dispatch(src, &check(&offer, &answer, good, true), None);
                 if !good {
@@ -1610,25 +1622,18 @@ mod tests {
             tcp_port: 7881,
             shards: 1,
         };
-        let remote = "100.111.75.17:1234".parse().unwrap();
-        assert_eq!(
-            cfg.destination((Protocol::Udp, remote), None),
-            Some((tail, 7882).into())
-        );
-        assert_eq!(
-            cfg.destination((Protocol::Tcp, remote), Some(lan)),
-            Some((lan, 7881).into())
-        );
+        let remote: SocketAddr = "100.111.75.17:1234".parse().unwrap();
+        assert_eq!(local_ip(&cfg.advertised_ips, remote.ip()), Some(tail));
+        assert_eq!(cfg.tcp_destination(remote, lan), Some((lan, 7881).into()));
         // An internal destination rewritten by the cloud NAT is not a candidate.
         assert_eq!(
-            cfg.destination((Protocol::Tcp, remote), Some("10.0.0.7".parse().unwrap())),
+            cfg.tcp_destination(remote, "10.0.0.7".parse().unwrap()),
             Some((tail, 7881).into())
         );
         assert_eq!(
-            cfg.destination((Protocol::Udp, "[::1]:9999".parse().unwrap()), None),
+            local_ip(&cfg.advertised_ips, Ipv6Addr::LOCALHOST.into()),
             None
         );
-        assert_eq!(normalized(wire(remote, true)), remote);
     }
 
     #[derive(Default)]
@@ -1678,8 +1683,8 @@ mod tests {
     #[test]
     fn outbound_consent_requires_nomination_and_refresh() {
         let mut permit = Consent::default();
-        let a = (Protocol::Udp, "127.0.0.1:7000".parse().unwrap());
-        let b = (Protocol::Udp, "127.0.0.1:7001".parse().unwrap());
+        let a = tuple(Protocol::Udp, "127.0.0.1:7000".parse().unwrap());
+        let b = tuple(Protocol::Udp, "127.0.0.1:7001".parse().unwrap());
         let now = Instant::now();
         permit.refresh(a, false, now);
         assert!(!permit.allows(a, now));
@@ -1697,8 +1702,8 @@ mod tests {
             peer: PeerKey::new(0, 1),
             shard: 1,
         };
-        let first = (Protocol::Udp, "127.0.0.1:9090".parse().unwrap());
-        let second = (Protocol::Udp, "127.0.0.1:9091".parse().unwrap());
+        let first = tuple(Protocol::Udp, "127.0.0.1:9090".parse().unwrap());
+        let second = tuple(Protocol::Udp, "127.0.0.1:9091".parse().unwrap());
         let mut routes = Routes::default();
         let now = Instant::now();
         routes.apply(Route::Register(owner, "abc".into(), SharedPaths::default()));
@@ -1706,7 +1711,7 @@ mod tests {
         routes.apply(Route::Verified(owner, second, false, now, None));
         assert_eq!(routes.lookup(first, now), Some(owner));
         assert_eq!(routes.lookup(second, now), None);
-        assert_eq!(routes.lookup((Protocol::Tcp, first.1), now), None);
+        assert_eq!(routes.lookup(tuple(Protocol::Tcp, first.remote), now), None);
         routes.apply(Route::Verified(owner, second, true, now, None));
         assert_eq!(routes.lookup(first, now), Some(owner));
         assert_eq!(routes.lookup(first, now + GRACE), None);
@@ -1715,6 +1720,54 @@ mod tests {
         routes.apply(Route::Forget(owner));
         assert!(routes.tuples.is_empty());
     }
+    #[tokio::test]
+    async fn blocked_udp_retry_keeps_the_original_local_socket_and_consent() {
+        use crate::tests::{address, multi_config, second_local_ip};
+        let ip = second_local_ip();
+        let cfg = MuxConfig {
+            advertised_ips: vec![address(0).ip(), ip],
+            ..multi_config(false)
+        };
+        let mux = Mux::bind_config(cfg, |_, _, _, _| {}).await.unwrap();
+        let sink = UdpSocket::bind((if ip.is_ipv4() { address(0).ip() } else { ip }, 0))
+            .await
+            .unwrap();
+        let local = SocketAddr::new(ip, mux.udp_port());
+        sink.connect(local).await.unwrap();
+        let dst = Tuple {
+            proto: Protocol::Udp,
+            remote: sink.local_addr().unwrap(),
+            local,
+        };
+        let room = RoomKey::new(1, 1);
+        mux.call(room, move |s| {
+            let key = PeerKey::new(1, 1);
+            s.join(room, key, false).unwrap();
+            let mut paths = Consent::default();
+            paths.refresh(dst, true, Instant::now());
+            s.peers[&key].consent.store(Arc::new(paths));
+            s.blocked = Some(Blocked {
+                key,
+                dst,
+                socket: s.sockets.source(local).unwrap().clone(),
+                frame: Frame {
+                    data: vec![22, 42],
+                    grant: None,
+                    path: None,
+                },
+                at: Instant::now(),
+            });
+        })
+        .await
+        .unwrap();
+        let mut data = [0; 2];
+        let (len, from) = timeout(Duration::from_secs(1), sink.recv_from(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((len, from, data), (2, local, [22, 42]));
+    }
+
     #[tokio::test]
     async fn revoked_earpiece_cannot_escape_blocked_udp_tcp_or_peer_queues() {
         use crate::tests::{address, connected_pair, edge, forward_scoped};
@@ -1749,7 +1802,8 @@ mod tests {
         };
         let blocked = Blocked {
             key: e.downlink.peer,
-            dst,
+            dst: tuple(Protocol::Udp, dst),
+            socket: Arc::new(UdpSocket::bind(address(0)).await.unwrap()),
             frame: next(),
             at: Instant::now(),
         };
@@ -1780,7 +1834,7 @@ mod tests {
             let key = peer.key();
             s.join(room, key, false).unwrap();
             let mut path = Consent::default();
-            path.refresh((Protocol::Udp, dst), true, Instant::now());
+            path.refresh(tuple(Protocol::Udp, dst), true, Instant::now());
             s.peers[&key].consent.store(Arc::new(path));
             s.blocked = Some(blocked);
             s.retry_udp();
@@ -1809,8 +1863,8 @@ mod tests {
         routes.apply(Route::Register(owner, "a".into(), live.clone()));
         routes.apply(Route::Register(other, "b".into(), rejected.clone()));
         let now = Instant::now();
-        let first = (Protocol::Tcp, crate::tests::address(9000));
-        let second = (Protocol::Tcp, crate::tests::address(9001));
+        let first = tuple(Protocol::Tcp, crate::tests::address(9000));
+        let second = tuple(Protocol::Tcp, crate::tests::address(9001));
         let (active, _rx) = mpsc::channel(2);
         let (probe, _rx2) = mpsc::channel(2);
         routes.apply(Route::Verified(
@@ -1843,7 +1897,7 @@ mod tests {
         ));
         assert!(rejected.load().writers.is_empty());
         assert_eq!(live.load().writers.len(), 1);
-        assert!(live.load().writers[&first.1].same_channel(&active));
+        assert!(live.load().writers[&first].same_channel(&active));
         routes.apply(Route::Verified(
             owner,
             second,
@@ -1851,8 +1905,8 @@ mod tests {
             now,
             Some(probe.clone()),
         ));
-        assert!(live.load().writers[&second.1].same_channel(&probe));
-        assert!(live.load().writers[&first.1].same_channel(&active));
+        assert!(live.load().writers[&second].same_channel(&probe));
+        assert!(live.load().writers[&first].same_channel(&active));
     }
 
     #[test]
@@ -1863,8 +1917,8 @@ mod tests {
             peer: PeerKey::new(1, 1),
         };
         let mut routes = Routes::default();
-        let first = (Protocol::Udp, crate::tests::address(9000));
-        let second = (Protocol::Udp, crate::tests::address(9001));
+        let first = tuple(Protocol::Udp, crate::tests::address(9000));
+        let second = tuple(Protocol::Udp, crate::tests::address(9001));
         routes.apply(Route::Register(owner, "abc".into(), SharedPaths::default()));
         routes.apply(Route::Verified(owner, first, true, now, None));
         routes.apply(Route::Verified(owner, second, true, now, None));
@@ -1884,8 +1938,8 @@ mod tests {
         };
         let other = Owner { shard: 1, ..first };
         let mut routes = Routes::default();
-        let a = (Protocol::Udp, crate::tests::address(9000));
-        let b = (Protocol::Udp, crate::tests::address(9001));
+        let a = tuple(Protocol::Udp, crate::tests::address(9000));
+        let b = tuple(Protocol::Udp, crate::tests::address(9001));
         let now = Instant::now();
         let later = now + GRACE;
         routes.apply(Route::Register(first, "a".into(), SharedPaths::default()));
@@ -1907,7 +1961,7 @@ mod tests {
         };
         let paths = SharedPaths::default();
         let mut routes = Routes::default();
-        let addr = |port| (Protocol::Udp, crate::tests::address(port));
+        let addr = |port| tuple(Protocol::Udp, crate::tests::address(port));
         routes.apply(Route::Register(owner, "host".into(), paths.clone()));
         routes.apply(Route::Verified(owner, addr(9000), true, now, None));
         routes.apply(Route::Selected(owner, addr(9000), now));
@@ -1934,7 +1988,7 @@ mod tests {
             shard: 0,
             peer: PeerKey::new(1, 1),
         };
-        let addr = (Protocol::Tcp, crate::tests::address(9876));
+        let addr = tuple(Protocol::Tcp, crate::tests::address(9876));
         let paths = SharedPaths::default();
         let (tx, mut rx) = mpsc::channel(2);
         let mut routes = Routes::default();
@@ -1985,7 +2039,7 @@ mod tests {
                 Some(replacement),
             ));
             assert!(paths.load().allows(addr, Instant::now()));
-            assert!(!paths.load().writers[&addr.1].same_channel(&tx));
+            assert!(!paths.load().writers[&addr].same_channel(&tx));
         }
         assert!(grant.valid());
         assert_eq!(sink.read_u8().await.unwrap(), if partial { 0 } else { 9 });
