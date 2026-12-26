@@ -82,11 +82,8 @@ pub trait EgressSink {
 /// Non-blocking scoped audio tap sink implemented by `fluxrtc-agent` and `fluxrtc-sim`.
 /// Implementations MUST remain lock-free / bounded (`try_push`) on the RTP thread.
 pub trait ScopedAudioTap {
-    fn try_tap_audio(
-        &mut self,
-        target_peer: PeerKey,
-        packet: &IngressPacketRef<'_>,
-    ) -> SendOutcome;
+    fn try_tap_audio(&mut self, target_peer: PeerKey, packet: &IngressPacketRef<'_>)
+        -> SendOutcome;
 }
 
 /// Sans-I/O effect collector passed during control/topology mutations.

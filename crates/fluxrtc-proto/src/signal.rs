@@ -58,7 +58,11 @@ impl ResumeTicketCodec {
         mac.finalize().into_bytes().to_vec()
     }
 
-    pub fn encode(&self, kind: ResumeTicketKind, claims: &ResumeTicketClaims) -> Result<String, GrantError> {
+    pub fn encode(
+        &self,
+        kind: ResumeTicketKind,
+        claims: &ResumeTicketClaims,
+    ) -> Result<String, GrantError> {
         let bytes = serde_json::to_vec(claims).map_err(|_| GrantError::MalformedEncoding)?;
         let payload_b64 = URL_SAFE_NO_PAD.encode(bytes);
         let mac_b64 = URL_SAFE_NO_PAD.encode(self.mac_for(kind, &payload_b64));

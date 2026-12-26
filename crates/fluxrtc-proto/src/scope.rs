@@ -68,7 +68,10 @@ pub fn sanitize_companions(raw: &[CompanionBadge]) -> Vec<CompanionBadge> {
         if id.is_empty() || name.is_empty() {
             continue;
         }
-        if out.iter().any(|existing: &CompanionBadge| existing.agent_id == id) {
+        if out
+            .iter()
+            .any(|existing: &CompanionBadge| existing.agent_id == id)
+        {
             continue;
         }
         out.push(CompanionBadge {
@@ -153,7 +156,9 @@ impl VoiceScope {
                 owner_device_id,
                 ..
             } => {
-                if recipient_peer_id != owner_peer_id || !matches!(recipient_entity, EntityKind::Human) {
+                if recipient_peer_id != owner_peer_id
+                    || !matches!(recipient_entity, EntityKind::Human)
+                {
                     return false;
                 }
                 match (owner_device_id.as_deref(), recipient_device_id) {
