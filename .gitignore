@@ -1,0 +1,8 @@
+/target
+/.worktrees
+/.cindy-worktrees
+/results
+/benchmarks/competitors/*/target
+*.profraw
+*.profdata
+.DS_Store

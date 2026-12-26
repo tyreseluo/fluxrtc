@@ -1,0 +1,15 @@
+[package]
+name = "fluxrtc-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sans-I/O protocol types, generational slot handles, cryptographic Whisper/Resume grants, and engine port traits for FluxRTC"
+
+[dependencies]
+base64.workspace = true
+hmac.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "fluxrtc-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Full-duplex in-process AI Voice Agent runtime: 300ms scoped pre-roll ring, VAD, turn detector, generation-gated Barge-In, 20ms pacer, and ActionGate"
+
+[dependencies]
+crossbeam-queue.workspace = true
+fluxrtc-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true

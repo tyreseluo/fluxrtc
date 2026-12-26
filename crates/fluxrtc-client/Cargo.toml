@@ -1,0 +1,32 @@
+[package]
+name = "fluxrtc-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform client media resilience, Whisper 150ms tail-gated uplink controller, adaptive P95 jitter buffer, RFC 2198 RED, and Makepad/OHOS safe WebRTC helpers"
+
+[dependencies]
+arc-swap.workspace = true
+combine.workspace = true
+crossbeam-queue.workspace = true
+fluxrtc-proto.workspace = true
+futures-util.workspace = true
+nanoaudio-g722.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+webpki-roots.workspace = true
+
+[target.'cfg(not(target_env = "ohos"))'.dependencies]
+rustls = { workspace = true, features = ["aws-lc-rs"] }
+str0m = { workspace = true, features = ["aws-lc-rs"] }
+
+[target.'cfg(target_env = "ohos")'.dependencies]
+rind-rustls.workspace = true
+rind-str0m.workspace = true
+rustls.workspace = true
+str0m.workspace = true
