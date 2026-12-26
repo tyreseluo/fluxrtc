@@ -89,10 +89,12 @@ impl<B: MediaBackend> Room<B> {
             {
                 return Err(Error::Conflict("stale_generation"));
             }
-            if generation != old.generation && peer.targets(agent) {
+            if (generation != old.generation || expires != old.expires) && peer.targets(agent) {
                 self.revoke(owner);
             }
         }
+        self.backend
+            .lease(owner, agent, generation, Some(expires))?;
         self.peer(owner)?.leases.insert(
             agent.into(),
             Lease {
@@ -115,19 +117,25 @@ impl<B: MediaBackend> Room<B> {
         if peer.targets(agent) {
             self.revoke(owner);
         }
-        Ok(())
+        self.backend.lease(owner, agent, generation, None)
     }
 
     pub fn request(
         &mut self,
         id: &str,
-        request_id: u64,
-        mid: String,
-        targets: Vec<String>,
-        ttl: u32,
+        msg: fluxrtc_proto::FluxClientMsg,
         signer: &WhisperGrantSigner,
         now: u64,
     ) -> Result<()> {
+        let fluxrtc_proto::FluxClientMsg::RequestWhisperGrant {
+            request_id,
+            dedicated_mid: mid,
+            target_agent_ids: targets,
+            ttl_ms: ttl,
+        } = msg
+        else {
+            return Err(Error::Invalid("invalid_grant_request"));
+        };
         let peer = self.peer(id)?;
         if ttl == 0 {
             return Err(Error::Invalid("invalid_ttl"));
@@ -209,10 +217,8 @@ impl<B: MediaBackend> Room<B> {
             .as_ref()
             .filter(|s| &s.claims == verified.claims() && peer.scope_valid(s, now))
             .ok_or(Error::Forbidden("scope_revoked"))?;
-        if !scope.active {
-            self.backend.activate(verified)?;
-            peer.scope.as_mut().expect("checked scope").active = true;
-        }
+        self.backend.activate(verified, &scope.generations)?;
+        peer.scope.as_mut().expect("checked scope").active = true;
         peer.send(Event::WhisperTrackActivated {
             request_id,
             dedicated_mid: mid.into(),

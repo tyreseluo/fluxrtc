@@ -1,7 +1,9 @@
 # fluxrtc-server
 
 `FluxServer::new(ServerConfig::default())` creates an in-memory signaling server.
-Serve `server.router()` with Axum or run `cargo run -p fluxrtc-server --bin fluxrtcd -- --workers 1`.
+For live media, call `FluxServer::bind_live(config).await?` and serve
+`server.router()` with Axum. The standalone daemon uses the same live backend.
+Run `cargo run --release -p fluxrtc-server --bin fluxrtcd -- --workers 1`.
 The daemon binds HTTP on loopback port 8090 by default. Set `--ws-url` to the
 public WebSocket endpoint when using a reverse proxy. Terminate TLS and apply
 access controls and rate limits at the proxy before exposing the service.
@@ -32,7 +34,25 @@ The authenticated subject must come from the application's identity provider.
   work and send asynchronous replies through `FluxRoomHandle::emit`.
   The default backend records bounded SDP/ICE history, tracks subscriptions
   and verified routes, and leaves WebRTC negotiation and RTP to the adapter.
-  The configured media ports are advertisements. The daemon binds HTTP only.
+- Live mode uses one advertised interface. The transport binds UDP and
+  passive ICE-TCP on the same port set by `--udp-mux-port` (default 7882).
+  It overrides `--ice-tcp-port` with that actual port. Embedded STUN/TURN
+  uses `--stun-turn-port` (default 3478). Set either binding to zero for
+  ephemeral ports. Read the bound values from `server.config()` or `/healthz`.
+- Each media shard owns one router. Send a client SDP offer with a receive
+  transceiver per desired downstream track. Compatible public streams are
+  subscribed automatically. A `SetSubscription` with a null layer disables
+  that source and media kind. A new subscription attempts a complete cached
+  video GOP. On a cache miss the publisher gets a layer demand with the
+  packet-loss recovery reason. The current Peer API has no outbound PLI method.
+- For trusted room audio processing, use `set_room_agent_consent` on the
+  live backend after validating source consent. Room agents receive public
+  audio only. Companion sessions receive only authorized whisper traffic.
+  `room_agent_stats` and `tap_stats` distinguish authorized RTP packets
+  from 10 ms PCM blocks delivered to the agent session. The built-in agent
+  decoder handles G.711 PCMU and PCMA. Private offers prefer G.711 when
+  available. Opus and G.722 are supported for forwarding but are not
+  decoded to PCM by this build.
 - Register each companion through the trusted room handle using
   `register_companion_lease(owner_peer_id, agent_id, generation, lease_expires_at_us)`.
   Use `server.now_us()` as the clock. The client badge only reports presence.
@@ -46,6 +66,10 @@ The authenticated subject must come from the application's identity provider.
   `reserve_private_mid` hook must keep that MID off public routes for the
   connection lifetime, even after revocation. Enforce expiry at packet time.
   Private text is authorized both on enqueue and immediately before writing.
+  Wait for `WhisperTrackActivated` with the original request ID, dedicated
+  MID and granted scope epoch before sending private audio. Live activation
+  requires a negotiated audio section, all current target generations and
+  a confirmed router subscription for every target.
 - Register proposals with `FluxRoomHandle::propose` or POST an `ActionProposal`
   to `/api/v1/rooms/{room_id}/proposals` using the host passcode as a bearer
   credential. Only the owner's socket receives the proposal and receipt.

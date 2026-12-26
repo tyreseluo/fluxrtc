@@ -118,8 +118,8 @@ impl<B: MediaBackend> Room<B> {
             if peer.private_mids.len() >= MAX_MIDS {
                 return Err(Error::Busy);
             }
-            peer.private_mids.insert(mid.into());
-            self.backend.reserve_private_mid(id, mid);
+            self.backend.reserve_private_mid(id, mid)?;
+            self.peer(id)?.private_mids.insert(mid.into());
         }
         Ok(())
     }

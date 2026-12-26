@@ -14,10 +14,10 @@ path = "src/main.rs"
 axum.workspace = true
 base64.workspace = true
 clap.workspace = true
-fluxrtc-agent = { workspace = true, optional = true }
-fluxrtc-core = { workspace = true, optional = true }
+fluxrtc-agent.workspace = true
+fluxrtc-core.workspace = true
 fluxrtc-proto.workspace = true
-fluxrtc-transport = { workspace = true, optional = true }
+fluxrtc-transport.workspace = true
 hmac.workspace = true
 rand.workspace = true
 serde.workspace = true

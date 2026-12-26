@@ -1,5 +1,5 @@
 //! One statically dispatched adapter per room. Hooks run under the room shard
-//! lock and must be nonblocking. Queue transport work, never call back inline.
+//! lock. Never call back into the room or wait for client I/O inside a hook.
 use crate::{Error, Result};
 use fluxrtc_proto::{
     ActionProposal, ActionReceipt, DegradeReason, FluxClientMsg, FluxServerMsg, LayerDemandNotice,
@@ -16,16 +16,28 @@ pub enum MediaEffect {
 }
 
 pub trait MediaBackend: Send + 'static {
-    fn joined(&mut self, participant: &ParticipantSummary);
+    fn joined(&mut self, participant: &ParticipantSummary) -> Result<()>;
+    fn lease(
+        &mut self,
+        _owner: &str,
+        _agent: &str,
+        _generation: u64,
+        _until: Option<u64>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn feedback(&mut self) -> Vec<MediaEffect> {
+        Vec::new()
+    }
     fn left(&mut self, peer_id: &str);
     fn companions_changed(&mut self, participant: &ParticipantSummary);
     /// Mark this audio MID private before handling SDP. Drop its media unless
     /// activated with a verified grant. Revocation must never make it public.
-    fn reserve_private_mid(&mut self, peer_id: &str, mid: &str);
+    fn reserve_private_mid(&mut self, peer_id: &str, mid: &str) -> Result<()>;
     /// SDP, ICE, subscription and cancel-turn messages only.
     fn signal(&mut self, peer_id: &str, message: FluxClientMsg) -> Result<Vec<MediaEffect>>;
     /// Enforce the verified expiry at packet time, even if control I/O stalls.
-    fn activate(&mut self, grant: VerifiedWhisperGrant) -> Result<()>;
+    fn activate(&mut self, grant: VerifiedWhisperGrant, generations: &[u64]) -> Result<()>;
     fn revoke(&mut self, peer_id: &str, epoch: ScopeEpoch);
     fn proposed(&mut self, proposal: &ActionProposal);
     /// Called exactly once per terminal transition, including expiry.
@@ -64,8 +76,9 @@ impl InMemorySignalingMediaBackend {
 }
 
 impl MediaBackend for InMemorySignalingMediaBackend {
-    fn joined(&mut self, p: &ParticipantSummary) {
+    fn joined(&mut self, p: &ParticipantSummary) -> Result<()> {
         self.history.entry(p.peer_id.clone()).or_default();
+        Ok(())
     }
     fn left(&mut self, peer: &str) {
         self.history.remove(peer);
@@ -75,11 +88,12 @@ impl MediaBackend for InMemorySignalingMediaBackend {
             .retain(|(source, target, _), _| source != peer && target != peer);
     }
     fn companions_changed(&mut self, _: &ParticipantSummary) {}
-    fn reserve_private_mid(&mut self, peer_id: &str, mid: &str) {
+    fn reserve_private_mid(&mut self, peer_id: &str, mid: &str) -> Result<()> {
         self.private_mids
             .entry(peer_id.into())
             .or_default()
             .insert(mid.into());
+        Ok(())
     }
     fn signal(&mut self, peer: &str, message: FluxClientMsg) -> Result<Vec<MediaEffect>> {
         if let FluxClientMsg::SetSubscription {
@@ -124,7 +138,7 @@ impl MediaBackend for InMemorySignalingMediaBackend {
         queue.push_back(message);
         Ok(Vec::new())
     }
-    fn activate(&mut self, grant: VerifiedWhisperGrant) -> Result<()> {
+    fn activate(&mut self, grant: VerifiedWhisperGrant, _: &[u64]) -> Result<()> {
         self.routes
             .insert(grant.claims().owner_peer_id.clone(), grant);
         Ok(())
