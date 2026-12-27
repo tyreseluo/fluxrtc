@@ -312,64 +312,88 @@ pub struct Depacketizer {
 }
 
 pub fn is_refresh(annex_b: &[u8]) -> bool {
-    let mut found = 0u8;
-    let mut parsed_params = false;
-    let mut sps_ids = [false; 32];
-    let mut pps_ids = [false; 256];
+    let mut generation = 0u64;
+    let mut sps_list: Vec<CachedSps> = Vec::new();
+    let mut pps_list: Vec<CachedPps> = Vec::new();
+    let mut active_pps_id: Option<u8> = None;
+    let mut saw_idr = false;
     for nal in annex_units(annex_b) {
         if nal.is_empty() || (nal[0] & 0x80) != 0 {
             return false;
         }
         match nal[0] & 31 {
+            1..=4 => return false,
             7 => {
-                if nal.len() < 2 {
+                if saw_idr {
                     return false;
                 }
-                if nal.len() >= 6 {
-                    let Some(sps_id) = parse_sps_id(nal) else {
-                        return false;
-                    };
-                    parsed_params = true;
-                    sps_ids[usize::from(sps_id)] = true;
+                let Some(sps_id) = parse_sps_id(nal) else {
+                    return false;
+                };
+                let unchanged = sps_list
+                    .iter()
+                    .any(|entry| entry.sps_id == sps_id && entry.bytes == nal);
+                if !unchanged {
+                    generation = generation.wrapping_add(1);
+                    sps_list.retain(|entry| entry.sps_id != sps_id);
+                    pps_list.retain(|pps| pps.sps_id != sps_id);
+                    sps_list.push(CachedSps {
+                        sps_id,
+                        generation,
+                        bytes: nal.to_vec(),
+                    });
                 }
-                found |= 1;
             }
             8 => {
-                if nal.len() < 2 {
+                if saw_idr {
                     return false;
                 }
-                if nal.len() >= 4 {
-                    let Some((pps_id, sps_id)) = parse_pps_ids(nal) else {
-                        return false;
-                    };
-                    if parsed_params && !sps_ids[usize::from(sps_id)] {
-                        continue;
-                    }
-                    parsed_params = true;
-                    pps_ids[usize::from(pps_id)] = true;
-                }
-                found |= 2;
+                let Some((pps_id, sps_id)) = parse_pps_ids(nal) else {
+                    return false;
+                };
+                pps_list.retain(|entry| entry.pps_id != pps_id);
+                let Some(sps_gen) = sps_list
+                    .iter()
+                    .find(|entry| entry.sps_id == sps_id)
+                    .map(|entry| entry.generation)
+                else {
+                    continue;
+                };
+                pps_list.push(CachedPps {
+                    pps_id,
+                    sps_id,
+                    sps_generation: sps_gen,
+                    bytes: nal.to_vec(),
+                });
             }
             5 => {
-                if nal.len() < 2 {
+                let Some(pps_id) = parse_idr_pps_id(nal) else {
+                    return false;
+                };
+                if let Some(prev) = active_pps_id {
+                    if prev != pps_id {
+                        return false;
+                    }
+                } else {
+                    active_pps_id = Some(pps_id);
+                }
+                let coherent = pps_list
+                    .iter()
+                    .find(|entry| entry.pps_id == pps_id)
+                    .is_some_and(|pps| {
+                        sps_list.iter().any(|sps| {
+                            sps.sps_id == pps.sps_id && sps.generation == pps.sps_generation
+                        })
+                    });
+                if !coherent {
                     return false;
                 }
-                if found == 3 {
-                    if parsed_params {
-                        if let Some(pps_id) = parse_idr_pps_id(nal) {
-                            if pps_ids[usize::from(pps_id)] {
-                                return true;
-                            }
-                        }
-                    } else {
-                        return true;
-                    }
-                }
+                saw_idr = true;
             }
             _ => {}
         }
     }
-    false
+    saw_idr
 }
 
 impl Depacketizer {
@@ -751,6 +775,34 @@ impl Depacketizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn test_sps0() -> [u8; 6] {
+        [0x67, 0x42, 0xe0, 0x2a, 0xda, 0x79]
+    }
+    fn test_pps0() -> [u8; 4] {
+        [0x68, 0xce, 0x3c, 0x80]
+    }
+    fn test_idr0() -> [u8; 4] {
+        [0x65, 0x88, 0x84, 0x21]
+    }
+
+    fn valid_stap_sps_pps() -> Vec<u8> {
+        let sps0 = test_sps0();
+        let pps0 = test_pps0();
+        let mut out = vec![24, 0, sps0.len() as u8];
+        out.extend_from_slice(&sps0);
+        out.extend_from_slice(&[0, pps0.len() as u8]);
+        out.extend_from_slice(&pps0);
+        out
+    }
+
+    fn valid_stap_refresh() -> Vec<u8> {
+        let idr0 = test_idr0();
+        let mut out = valid_stap_sps_pps();
+        out.extend_from_slice(&[0, idr0.len() as u8]);
+        out.extend_from_slice(&idr0);
+        out
+    }
+
     #[test]
     fn full_ready_queue_accepts_refresh_and_cancels_retry() {
         let mut d = Depacketizer::default();
@@ -759,13 +811,17 @@ mod tests {
         }
         d.request_recovery();
         assert!(d.poll(Tick::ZERO));
+        // Short truncated 2-byte parameter sets must NOT clear recovery or flush ready queue.
         d.push_at(
             Tick(1),
             REORDER_LIMIT + 1,
-            100,
+            99,
             true,
             &[24, 0, 2, 7, 1, 0, 2, 8, 1, 0, 2, 5, 1],
         );
+        assert!(d.awaiting_refresh());
+        assert!(d.deadline().is_some());
+        d.push_at(Tick(2), REORDER_LIMIT + 2, 100, true, &valid_stap_refresh());
         assert!(!d.awaiting_refresh());
         assert_eq!(d.deadline(), None);
         assert_eq!(d.pop_ready().unwrap().0, 100);
@@ -787,15 +843,9 @@ mod tests {
         }
         assert!(d.frame.is_empty());
         assert!(d.awaiting_refresh());
-        d.push_at(
-            Tick::from_millis(2800),
-            3,
-            2,
-            false,
-            &[24, 0, 2, 7, 1, 0, 2, 8, 1],
-        );
+        d.push_at(Tick::from_millis(2800), 3, 2, false, &valid_stap_sps_pps());
         assert!(d.awaiting_refresh());
-        d.push_at(Tick::from_millis(2801), 4, 2, true, &[0x65, 1]);
+        d.push_at(Tick::from_millis(2801), 4, 2, true, &test_idr0());
         assert!(is_refresh(&d.pop_ready().unwrap().1));
         assert_eq!(d.deadline(), None);
         assert!(!d.poll(Tick::from_secs(10)));
@@ -1021,14 +1071,49 @@ mod tests {
         assert!(a.awaiting_refresh());
     }
     #[test]
+    fn is_refresh_rejects_truncated_multi_slice_and_remapped_inband_sets() {
+        let sps0 = test_sps0();
+        let sps0_v2 = [0x67, 0x42, 0xe0, 0x2a, 0xda, 0x7b];
+        let pps0_to_0 = test_pps0();
+        let pps0_to_1 = [0x68, 0x94, 0x3c, 0x80]; // 0b1_010_0100: pps_id=0 (1), sps_id=1 (010)
+        let idr0 = test_idr0();
+        let idr1 = [0x65, 0x88, 0x44, 0x21];
+
+        let build = |nals: &[&[u8]]| {
+            let mut au = Vec::new();
+            for nal in nals {
+                au.extend_from_slice(PREFIX);
+                au.extend_from_slice(nal);
+            }
+            au
+        };
+        assert!(is_refresh(&build(&[&sps0, &pps0_to_0, &idr0, &idr0])));
+        // Truncated SPS/PPS/IDR rejected.
+        assert!(!is_refresh(&build(&[
+            &[0x67, 0x42],
+            &[0x68, 0xce],
+            &[0x65, 1]
+        ])));
+        // Second IDR slice malformed or referencing a different PPS ID rejected.
+        assert!(!is_refresh(&build(&[&sps0, &pps0_to_0, &idr0, &[0x65, 1]])));
+        assert!(!is_refresh(&build(&[&sps0, &pps0_to_0, &idr0, &idr1])));
+        // Same-ID SPS replacement after PPS0 invalidates PPS0 until a fresh PPS0 arrives.
+        assert!(!is_refresh(&build(&[&sps0, &pps0_to_0, &sps0_v2, &idr0])));
+        assert!(is_refresh(&build(&[
+            &sps0, &pps0_to_0, &sps0_v2, &pps0_to_0, &idr0
+        ])));
+        // PPS0 remapped to absent SPS1 clears old PPS0->SPS0 mapping.
+        assert!(!is_refresh(&build(&[&sps0, &pps0_to_0, &pps0_to_1, &idr0])));
+    }
+    #[test]
     fn separate_holes_keep_independent_deadlines() {
         let mut d = Depacketizer::default();
         d.push_at(Tick::ZERO, 0, 1, false, &[1]);
         d.push_at(Tick::ZERO, 2, 1, true, &[1]);
-        d.push_at(Tick(14000), 4, 2, true, &[0x65, 5]);
+        d.push_at(Tick(14000), 4, 2, true, &test_idr0());
         assert!(d.poll(Tick(15000)));
         assert_eq!(d.deadline(), Some(Tick(29000)));
-        d.push_at(Tick(16000), 3, 2, false, &[24, 0, 2, 7, 1, 0, 2, 8, 1]);
+        d.push_at(Tick(16000), 3, 2, false, &valid_stap_sps_pps());
         assert!(is_refresh(&d.pop_ready().unwrap().1));
     }
     #[test]
@@ -1037,8 +1122,14 @@ mod tests {
         assert!(packetize(&[0, 0, 1, 7, 0, 0, 1]).is_err());
     }
     fn sample() -> Vec<u8> {
-        let mut b = vec![0, 0, 0, 1, 0x67, 42, 0, 0, 0, 1, 0x48, 9, 0, 0, 0, 1, 0x65];
-        b.extend([12; 4100]);
+        let mut b = Vec::new();
+        b.extend_from_slice(PREFIX);
+        b.extend_from_slice(&test_sps0());
+        b.extend_from_slice(PREFIX);
+        b.extend_from_slice(&test_pps0());
+        b.extend_from_slice(PREFIX);
+        b.extend_from_slice(&test_idr0());
+        b.extend([12; 4097]);
         b
     }
     #[test]
