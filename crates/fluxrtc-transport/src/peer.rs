@@ -234,14 +234,13 @@ impl Peer {
             .enable_g722(true, false)
             .enable_pcmu(true, false)
             .enable_pcma(true, false);
-        // Register H.264 before VP8 so mixed native (VideoToolbox/MediaFoundation)
-        // and browser rooms negotiate zero-transcode hardware H.264 by default.
+        // Register Constrained Baseline H.264 Level 4.2 (1080p60, level-asymmetry-allowed=1)
+        // on non-colliding PTs 108/109 (avoiding Opus PT 111) before VP8 so mixed native
+        // and browser rooms negotiate zero-transcode hardware H.264 without cross-profile
+        // Baseline -> Constrained-Baseline mislabeling.
         builder
             .codec_config()
-            .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
-        builder
-            .codec_config()
-            .add_h264(110.into(), Some(111.into()), true, 0x42001f);
+            .add_h264(108.into(), Some(109.into()), true, 0x42e02a);
         let builder = builder.enable_vp8(true);
         let mut peer = Self {
             key,
@@ -1158,5 +1157,105 @@ mod tests {
             );
             assert!(peer.dropped_transmits() > 0);
         }
+    }
+
+    #[test]
+    fn bundle_pts_unique_and_h264_42e02a_negotiates_with_42e01f_without_cross_profile_leak() {
+        use str0m::media::{Direction, MediaKind};
+        let now = Instant::now();
+        let peer = Peer::new(PeerKey::new(1, 1), true, true, now).unwrap();
+        let mut seen = HashSet::new();
+        for p in peer.rtc.codec_config().params() {
+            assert!(seen.insert(*p.pt()), "duplicate primary PT {}", *p.pt());
+            if let Some(rtx) = p.resend() {
+                assert!(seen.insert(*rtx), "duplicate RTX PT {}", *rtx);
+            }
+            if let Some(red) = p.red() {
+                assert!(seen.insert(*red), "duplicate RED PT {}", *red);
+            }
+        }
+        // Verify BUNDLE PT uniqueness and apt mapping in both audio-first and video-first offers.
+        for audio_first in [true, false] {
+            let mut offerer = Peer::new(PeerKey::new(2, 1), false, true, now).unwrap();
+            let mut change = offerer.rtc.sdp_api();
+            if audio_first {
+                change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+                change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+            } else {
+                change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+                change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+            }
+            let (offer, _) = change.apply().unwrap();
+            let sdp = offer.to_sdp_string();
+            assert!(sdp.contains("a=rtpmap:108 H264/90000"));
+            assert!(sdp.contains("a=rtpmap:109 rtx/90000"));
+            assert!(sdp.contains("a=fmtp:109 apt=108"));
+            assert!(sdp.contains("profile-level-id=42e02a"));
+            let mut rtpmap_pts = HashSet::new();
+            for line in sdp.lines() {
+                if let Some(rest) = line.strip_prefix("a=rtpmap:") {
+                    let pt: u8 = rest
+                        .split_ascii_whitespace()
+                        .next()
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    assert!(
+                        rtpmap_pts.insert(pt),
+                        "duplicate SDP rtpmap PT {pt} in:\n{sdp}"
+                    );
+                }
+            }
+        }
+        // Browser offering Constrained Baseline Level 3.1 (0x42e01f) negotiates H.264 with Peer (0x42e02a).
+        let build_rtc = |profile: u32, pt: u8, rtx: u8, with_vp8: bool| {
+            #[cfg(feature = "hw-crypto")]
+            let provider = str0m::crypto::from_feature_flags();
+            #[cfg(all(not(feature = "hw-crypto"), feature = "pure-rust"))]
+            let provider = rind_str0m::default_provider();
+            let mut b = Rtc::builder()
+                .set_crypto_provider(Arc::new(provider))
+                .clear_codecs()
+                .enable_vp8(with_vp8);
+            b.codec_config()
+                .add_h264(pt.into(), Some(rtx.into()), true, profile);
+            b.build(now)
+        };
+        let mut browser_cb = build_rtc(0x42e01f, 102, 103, true);
+        let mut change = browser_cb.sdp_api();
+        let mid_cb = change.add_media(
+            MediaKind::Video,
+            Direction::SendRecv,
+            Some("cam".into()),
+            None,
+            None,
+        );
+        let (offer_cb, pending_cb) = change.apply().unwrap();
+        let mut sfu_cb = Peer::new(PeerKey::new(4, 1), true, true, now).unwrap();
+        let answer_cb = sfu_cb.answer(&offer_cb.to_sdp_string()).unwrap();
+        browser_cb
+            .sdp_api()
+            .accept_answer(pending_cb, SdpAnswer::from_sdp_string(&answer_cb).unwrap())
+            .unwrap();
+        assert!(sfu_cb
+            .preview_binding_for(mid_cb, None, CodecKind::H264)
+            .is_ok());
+
+        // Unconstrained-Baseline-only peer (0x42001f) must NOT be mislabeled onto Constrained Baseline.
+        let mut legacy_b = build_rtc(0x42001f, 127, 121, false);
+        let mut change = legacy_b.sdp_api();
+        let mid_b = change.add_media(
+            MediaKind::Video,
+            Direction::SendRecv,
+            Some("cam".into()),
+            None,
+            None,
+        );
+        let (offer_b, _) = change.apply().unwrap();
+        let mut sfu_b = Peer::new(PeerKey::new(6, 1), true, true, now).unwrap();
+        let _ = sfu_b.answer(&offer_b.to_sdp_string()).unwrap();
+        assert!(sfu_b
+            .preview_binding_for(mid_b, None, CodecKind::H264)
+            .is_err());
     }
 }

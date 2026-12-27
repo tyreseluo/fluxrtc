@@ -9,6 +9,8 @@ pub const MTU: usize = MAX_PAYLOAD;
 /// Standard Ethernet/WebRTC inbound RTP payload ceiling (browsers default to ~1200 B).
 pub const MAX_RTP_PAYLOAD: usize = 1500;
 const MAX_PARAM_SET_BYTES: usize = 4096;
+const MAX_RBSP_HEADER_BYTES: usize = 32;
+const MAX_CACHED_PARAM_SETS: usize = 4;
 const REORDER_LIMIT: u16 = 24;
 const HOLD: u64 = 15_000;
 const PLI_INTERVAL: u64 = 250_000;
@@ -124,6 +126,169 @@ struct Held {
     deadline: Tick,
 }
 
+#[derive(Clone)]
+struct CachedSps {
+    sps_id: u8,
+    generation: u64,
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct CachedPps {
+    pps_id: u8,
+    sps_id: u8,
+    sps_generation: u64,
+    bytes: Vec<u8>,
+}
+
+struct RbspBits {
+    buf: [u8; MAX_RBSP_HEADER_BYTES],
+    bit_len: usize,
+    bit_pos: usize,
+}
+
+impl RbspBits {
+    fn from_nal_body(body: &[u8]) -> Option<Self> {
+        if body.is_empty() {
+            return None;
+        }
+        let mut buf = [0u8; MAX_RBSP_HEADER_BYTES];
+        let mut len = 0usize;
+        let mut zeros = 0usize;
+        let mut i = 0usize;
+        while i < body.len() && len < MAX_RBSP_HEADER_BYTES {
+            let b = body[i];
+            if zeros >= 2 && b == 3 {
+                let next = *body.get(i + 1)?;
+                if next > 3 {
+                    return None;
+                }
+                zeros = 0;
+                i += 1;
+                continue;
+            }
+            if zeros >= 2 && b <= 2 {
+                if b == 0 {
+                    zeros += 1;
+                } else {
+                    return None;
+                }
+            } else if b == 0 {
+                zeros += 1;
+            } else {
+                zeros = 0;
+            }
+            buf[len] = b;
+            len += 1;
+            i += 1;
+        }
+        if len == 0 {
+            return None;
+        }
+        Some(Self {
+            buf,
+            bit_len: len * 8,
+            bit_pos: 0,
+        })
+    }
+
+    fn remaining_bits(&self) -> usize {
+        self.bit_len.saturating_sub(self.bit_pos)
+    }
+
+    fn skip_bits(&mut self, count: usize) -> Option<()> {
+        if self.remaining_bits() < count {
+            return None;
+        }
+        self.bit_pos += count;
+        Some(())
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        if self.bit_pos >= self.bit_len {
+            return None;
+        }
+        let byte = self.buf[self.bit_pos / 8];
+        let shift = 7 - (self.bit_pos % 8);
+        self.bit_pos += 1;
+        Some(u32::from((byte >> shift) & 1))
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut leading_zeros = 0u32;
+        loop {
+            if self.read_bit()? == 1 {
+                break;
+            }
+            leading_zeros += 1;
+            if leading_zeros > 16 {
+                return None;
+            }
+        }
+        let mut suffix = 0u32;
+        for _ in 0..leading_zeros {
+            suffix = (suffix << 1) | self.read_bit()?;
+        }
+        Some(((1u32 << leading_zeros) - 1) + suffix)
+    }
+}
+
+pub fn parse_sps_id(nal: &[u8]) -> Option<u8> {
+    if !(6..=MAX_PARAM_SET_BYTES).contains(&nal.len()) {
+        return None;
+    }
+    let h = nal[0];
+    if (h & 0x80) != 0 || (h & 0x60) == 0 || (h & 31) != 7 {
+        return None;
+    }
+    let mut bits = RbspBits::from_nal_body(&nal[1..])?;
+    bits.skip_bits(24)?;
+    let sps_id = bits.read_ue()?;
+    let log2_max_frame_num_minus4 = bits.read_ue()?;
+    if sps_id > 31 || log2_max_frame_num_minus4 > 12 {
+        return None;
+    }
+    Some(sps_id as u8)
+}
+
+pub fn parse_pps_ids(nal: &[u8]) -> Option<(u8, u8)> {
+    if !(4..=MAX_PARAM_SET_BYTES).contains(&nal.len()) {
+        return None;
+    }
+    let h = nal[0];
+    if (h & 0x80) != 0 || (h & 0x60) == 0 || (h & 31) != 8 {
+        return None;
+    }
+    let mut bits = RbspBits::from_nal_body(&nal[1..])?;
+    let pps_id = bits.read_ue()?;
+    let sps_id = bits.read_ue()?;
+    if pps_id > 255 || sps_id > 31 || bits.remaining_bits() < 8 {
+        return None;
+    }
+    Some((pps_id as u8, sps_id as u8))
+}
+
+pub fn parse_idr_pps_id(nal: &[u8]) -> Option<u8> {
+    if nal.len() < 4 {
+        return None;
+    }
+    let h = nal[0];
+    if (h & 0x80) != 0 || (h & 0x60) == 0 || (h & 31) != 5 {
+        return None;
+    }
+    let mut bits = RbspBits::from_nal_body(&nal[1..])?;
+    let _first_mb = bits.read_ue()?;
+    let slice_type = bits.read_ue()?;
+    if slice_type > 9 || (slice_type % 5 != 2 && slice_type % 5 != 4) {
+        return None;
+    }
+    let pps_id = bits.read_ue()?;
+    if pps_id > 255 {
+        return None;
+    }
+    Some(pps_id as u8)
+}
+
 #[derive(Default)]
 pub struct Depacketizer {
     next: Option<u16>,
@@ -141,20 +306,66 @@ pub struct Depacketizer {
     retry_due: Option<Tick>,
     retry_us: u64,
     last_pli: Option<Tick>,
-    cached_sps: Vec<u8>,
-    cached_pps: Vec<u8>,
+    param_generation: u64,
+    sps_cache: Vec<CachedSps>,
+    pps_cache: Vec<CachedPps>,
 }
 
 pub fn is_refresh(annex_b: &[u8]) -> bool {
-    let mut found = 0;
+    let mut found = 0u8;
+    let mut parsed_params = false;
+    let mut sps_ids = [false; 32];
+    let mut pps_ids = [false; 256];
     for nal in annex_units(annex_b) {
-        if nal.is_empty() {
+        if nal.is_empty() || (nal[0] & 0x80) != 0 {
             return false;
         }
         match nal[0] & 31 {
-            7 => found |= 1,
-            8 => found |= 2,
-            5 if found == 3 => return true,
+            7 => {
+                if nal.len() < 2 {
+                    return false;
+                }
+                if nal.len() >= 6 {
+                    let Some(sps_id) = parse_sps_id(nal) else {
+                        return false;
+                    };
+                    parsed_params = true;
+                    sps_ids[usize::from(sps_id)] = true;
+                }
+                found |= 1;
+            }
+            8 => {
+                if nal.len() < 2 {
+                    return false;
+                }
+                if nal.len() >= 4 {
+                    let Some((pps_id, sps_id)) = parse_pps_ids(nal) else {
+                        return false;
+                    };
+                    if parsed_params && !sps_ids[usize::from(sps_id)] {
+                        continue;
+                    }
+                    parsed_params = true;
+                    pps_ids[usize::from(pps_id)] = true;
+                }
+                found |= 2;
+            }
+            5 => {
+                if nal.len() < 2 {
+                    return false;
+                }
+                if found == 3 {
+                    if parsed_params {
+                        if let Some(pps_id) = parse_idr_pps_id(nal) {
+                            if pps_ids[usize::from(pps_id)] {
+                                return true;
+                            }
+                        }
+                    } else {
+                        return true;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -331,12 +542,15 @@ impl Depacketizer {
             return;
         }
         if !self.damaged {
-            self.capture_parameter_sets_and_backfill_idr();
+            let need_refresh = self.recovering
+                || self.ready.len() > usize::from(REORDER_LIMIT)
+                || self.ready_bytes + self.frame.capacity() > MAX_READY_BYTES;
+            self.update_param_cache_and_backfill_recovery_idr(need_refresh);
             let full = self.ready.len() > usize::from(REORDER_LIMIT)
                 || self.ready_bytes + self.frame.capacity() > MAX_READY_BYTES;
             if (full || self.recovering) && !is_refresh(&self.frame) {
                 self.request_recovery();
-            } else {
+            } else if self.frame.capacity() <= MAX_READY_BYTES {
                 if full {
                     // A complete refresh supersedes every queued dependency.
                     self.ready.clear();
@@ -347,13 +561,17 @@ impl Depacketizer {
                 self.ready_bytes += self.frame.capacity();
                 self.ready.push_back((ts, std::mem::take(&mut self.frame)));
                 std::mem::swap(&mut self.frame, &mut self.spare);
+            } else {
+                self.request_recovery();
             }
         }
         self.reset();
     }
 
-    fn capture_parameter_sets_and_backfill_idr(&mut self) {
+    fn update_param_cache_and_backfill_recovery_idr(&mut self, need_refresh: bool) {
         let (mut has_sps, mut has_pps, mut has_idr) = (false, false, false);
+        let mut target_pps_id: Option<u8> = None;
+        let mut idr_coherent = true;
         for nal in annex_units(&self.frame) {
             if nal.is_empty() {
                 continue;
@@ -361,37 +579,97 @@ impl Depacketizer {
             match nal[0] & 31 {
                 7 => {
                     has_sps = true;
-                    if nal.len() <= MAX_PARAM_SET_BYTES && self.cached_sps != nal {
-                        self.cached_sps.clear();
-                        self.cached_sps.extend_from_slice(nal);
+                    if let Some(sps_id) = parse_sps_id(nal) {
+                        let unchanged = self
+                            .sps_cache
+                            .iter()
+                            .any(|entry| entry.sps_id == sps_id && entry.bytes == nal);
+                        if !unchanged {
+                            self.param_generation = self.param_generation.wrapping_add(1);
+                            let generation = self.param_generation;
+                            self.sps_cache.retain(|entry| entry.sps_id != sps_id);
+                            if self.sps_cache.len() >= MAX_CACHED_PARAM_SETS {
+                                let evicted = self.sps_cache.remove(0);
+                                self.pps_cache.retain(|pps| pps.sps_id != evicted.sps_id);
+                            }
+                            self.pps_cache.retain(|pps| pps.sps_id != sps_id);
+                            self.sps_cache.push(CachedSps {
+                                sps_id,
+                                generation,
+                                bytes: nal.to_vec(),
+                            });
+                        }
+                    } else {
+                        self.sps_cache.clear();
+                        self.pps_cache.clear();
                     }
                 }
                 8 => {
                     has_pps = true;
-                    if nal.len() <= MAX_PARAM_SET_BYTES && self.cached_pps != nal {
-                        self.cached_pps.clear();
-                        self.cached_pps.extend_from_slice(nal);
+                    if let Some((pps_id, sps_id)) = parse_pps_ids(nal) {
+                        self.pps_cache.retain(|entry| entry.pps_id != pps_id);
+                        if let Some(sps_gen) = self
+                            .sps_cache
+                            .iter()
+                            .find(|entry| entry.sps_id == sps_id)
+                            .map(|entry| entry.generation)
+                        {
+                            if self.pps_cache.len() >= MAX_CACHED_PARAM_SETS {
+                                self.pps_cache.remove(0);
+                            }
+                            self.pps_cache.push(CachedPps {
+                                pps_id,
+                                sps_id,
+                                sps_generation: sps_gen,
+                                bytes: nal.to_vec(),
+                            });
+                        }
+                    } else {
+                        self.pps_cache.clear();
                     }
                 }
-                5 => has_idr = true,
+                5 => {
+                    has_idr = true;
+                    if let Some(pps_id) = parse_idr_pps_id(nal) {
+                        if let Some(prev) = target_pps_id {
+                            if prev != pps_id {
+                                idr_coherent = false;
+                            }
+                        } else {
+                            target_pps_id = Some(pps_id);
+                        }
+                    } else {
+                        idr_coherent = false;
+                    }
+                }
                 _ => {}
             }
         }
-        if has_idr
-            && (!has_sps || !has_pps)
-            && !self.cached_sps.is_empty()
-            && !self.cached_pps.is_empty()
-        {
-            let extra = 2 * PREFIX.len() + self.cached_sps.len() + self.cached_pps.len();
-            if self.frame.len() + extra <= MAX_FRAME {
-                let mut combined = Vec::with_capacity(self.frame.len() + extra);
-                combined.extend_from_slice(PREFIX);
-                combined.extend_from_slice(&self.cached_sps);
-                combined.extend_from_slice(PREFIX);
-                combined.extend_from_slice(&self.cached_pps);
-                combined.extend_from_slice(&self.frame);
-                self.frame = combined;
-            }
+        if !need_refresh || has_sps || has_pps || !has_idr || !idr_coherent {
+            return;
+        }
+        let Some(pps_id) = target_pps_id else {
+            return;
+        };
+        let Some(pps) = self.pps_cache.iter().find(|entry| entry.pps_id == pps_id) else {
+            return;
+        };
+        let Some(sps) = self
+            .sps_cache
+            .iter()
+            .find(|entry| entry.sps_id == pps.sps_id && entry.generation == pps.sps_generation)
+        else {
+            return;
+        };
+        let extra = 2 * PREFIX.len() + sps.bytes.len() + pps.bytes.len();
+        if self.frame.len() + extra <= MAX_FRAME {
+            let mut combined = Vec::with_capacity(self.frame.len() + extra);
+            combined.extend_from_slice(PREFIX);
+            combined.extend_from_slice(&sps.bytes);
+            combined.extend_from_slice(PREFIX);
+            combined.extend_from_slice(&pps.bytes);
+            combined.extend_from_slice(&self.frame);
+            self.frame = combined;
         }
     }
 
@@ -604,38 +882,131 @@ mod tests {
         }
     }
     #[test]
-    fn browser_1200_byte_fragments_and_cached_parameter_set_idr_recover() {
+    fn browser_1200_byte_fragments_and_coherent_cached_parameter_set_recovery() {
         let mut d = Depacketizer::default();
-        // Browser sends 1,200-byte FU-A fragments (> 1,140 B wire packetizer slice).
-        let mut start = vec![0x7c, 0x85];
-        start.extend([0xab; 1198]);
-        assert_eq!(start.len(), 1200);
-        let mut end = vec![0x7c, 0x45];
-        end.extend([0xcd; 1198]);
-        d.push_at(
-            Tick::ZERO,
-            10,
-            9000,
-            false,
-            &[24, 0, 3, 0x67, 0x42, 0xe0, 0, 2, 0x68, 0xce],
-        );
-        d.push_at(Tick::ZERO, 11, 9000, false, &start);
-        d.push_at(Tick::ZERO, 12, 9000, true, &end);
+        // Valid Constrained Baseline Level 4.2 SPS (sps_id=0) + PPS (pps_id=0 -> sps_id=0).
+        let sps0 = [0x67, 0x42, 0xe0, 0x2a, 0xda, 0x79];
+        let pps0 = [0x68, 0xce, 0x3c, 0x80];
+        // Browser sends 1,200-byte FU-A fragments (> 1,140 B wire packetizer slice) for IDR -> pps_id=0.
+        let mut start0 = vec![0x7c, 0x85, 0x88, 0x84, 0x21];
+        start0.extend([0xab; 1195]);
+        assert_eq!(start0.len(), 1200);
+        let mut end0 = vec![0x7c, 0x45];
+        end0.extend([0xcd; 1198]);
+        let mut stap0 = vec![24, 0, sps0.len() as u8];
+        stap0.extend_from_slice(&sps0);
+        stap0.extend_from_slice(&[0, pps0.len() as u8]);
+        stap0.extend_from_slice(&pps0);
+        d.push_at(Tick::ZERO, 10, 9000, false, &stap0);
+        d.push_at(Tick::ZERO, 11, 9000, false, &start0);
+        d.push_at(Tick::ZERO, 12, 9000, true, &end0);
         let first = d.pop_ready().expect("1200B browser keyframe");
         assert!(is_refresh(&first.1));
 
-        // Later loss (seq 13..19 lost) triggers recovery; browser responds with bare IDR
-        // at seq 20..21 using cached SPS/PPS, released once the 15 ms reorder hold expires.
+        // Normal (non-recovering) bare IDR must NOT be modified or prepended.
+        let bare_idr0 = [0x65, 0x88, 0x84, 0x21, 0x99];
+        d.push_at(Tick::from_millis(33), 13, 12000, true, &bare_idr0);
+        let normal = d.pop_ready().expect("normal bare IDR");
+        assert_eq!(normal.1, [0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0x99]);
+
+        // Packet loss triggers recovery; browser responds with bare IDR(pps_id=0)
+        // at seq 20..21 -> backfilled with exact SPS0 + PPS0 + IDR0 bytes.
         d.request_recovery();
         assert!(d.awaiting_refresh());
-        d.push_at(Tick::from_millis(300), 20, 18000, false, &start);
-        d.push_at(Tick::from_millis(300), 21, 18000, true, &end);
+        d.push_at(Tick::from_millis(300), 20, 18000, false, &start0);
+        d.push_at(Tick::from_millis(300), 21, 18000, true, &end0);
         d.expire(Tick::from_millis(315));
         let recovered = d
             .pop_ready()
-            .expect("bare IDR backfilled from cached SPS/PPS");
+            .expect("bare IDR backfilled from coherent cached SPS0/PPS0");
         assert!(!d.awaiting_refresh());
+        assert_eq!(d.deadline(), None);
         assert!(is_refresh(&recovered.1));
+        let mut expected = Vec::new();
+        expected.extend_from_slice(PREFIX);
+        expected.extend_from_slice(&sps0);
+        expected.extend_from_slice(PREFIX);
+        expected.extend_from_slice(&pps0);
+        expected.extend_from_slice(PREFIX);
+        expected.push(0x65);
+        expected.extend_from_slice(&start0[2..]);
+        expected.extend_from_slice(&end0[2..]);
+        assert_eq!(recovered.1, expected);
+
+        // Partial encoder switch: SPS1 (sps_id=1) + IDR(pps_id=1) WITHOUT PPS1 must NOT
+        // mix stale PPS0 or duplicate SPS1, and must keep recovery/PLI retry active!
+        let sps1 = [0x67, 0x42, 0xe0, 0x2a, 0x5a, 0x79]; // sps_id=1, log2_max_frame_num=0
+        let idr1 = [0x65, 0x88, 0x44, 0x21, 0x77]; // first_mb=0, slice_type=7, pps_id=1
+        d.request_recovery();
+        assert!(d.poll(Tick::from_millis(320)));
+        d.push_at(Tick::from_millis(330), 22, 21000, false, &sps1);
+        d.push_at(Tick::from_millis(330), 23, 21000, true, &idr1);
+        assert!(d.pop_ready().is_none());
+        assert!(d.awaiting_refresh());
+        assert!(d.deadline().is_some());
+
+        // Once PPS1 (pps_id=1 -> sps_id=1) arrives and a bare recovery IDR(pps_id=1) follows,
+        // backfill uses exact SPS1 + PPS1.
+        let pps1 = [0x68, 0x4a, 0x3c, 0x80]; // 0b010_010_10: pps_id=1 (010), sps_id=1 (010)
+        d.push_at(Tick::from_millis(340), 24, 24000, true, &pps1);
+        assert!(d.pop_ready().is_none());
+        assert!(d.awaiting_refresh());
+        d.push_at(Tick::from_millis(350), 25, 27000, true, &idr1);
+        let switched = d.pop_ready().expect("backfilled SPS1 + PPS1 + IDR1");
+        assert!(!d.awaiting_refresh());
+        assert_eq!(d.deadline(), None);
+        let mut expected1 = Vec::new();
+        expected1.extend_from_slice(PREFIX);
+        expected1.extend_from_slice(&sps1);
+        expected1.extend_from_slice(PREFIX);
+        expected1.extend_from_slice(&pps1);
+        expected1.extend_from_slice(PREFIX);
+        expected1.extend_from_slice(&idr1);
+        assert_eq!(switched.1, expected1);
+
+        // Same-ID SPS replacement (sps_id=1 with new bytes) must invalidate old PPS1 generation
+        // so bare IDR(pps_id=1) cannot mix SPS1_v2 with stale PPS1_v1.
+        let sps1_v2 = [0x67, 0x42, 0xe0, 0x2a, 0x5a, 0x7b];
+        d.request_recovery();
+        d.push_at(Tick::from_millis(355), 26, 28500, false, &sps1_v2);
+        d.push_at(Tick::from_millis(355), 27, 28500, true, &idr1);
+        assert!(d.pop_ready().is_none());
+        assert!(d.awaiting_refresh());
+
+        // Malformed header-only 0x67/0x68 or oversized (>4096 B) SPS replacement must
+        // invalidate cached parameter sets so stale entries are never reused.
+        d.push_at(Tick::from_millis(360), 28, 30000, true, &[0x67]);
+        d.request_recovery();
+        d.push_at(Tick::from_millis(370), 29, 33000, true, &idr1);
+        assert!(d.pop_ready().is_none());
+        assert!(d.awaiting_refresh());
+
+        // Re-populate SPS1/PPS1, then send >4096 B SPS via FU-A -> cache cleared again.
+        let mut stap1 = vec![24, 0, sps1.len() as u8];
+        stap1.extend_from_slice(&sps1);
+        stap1.extend_from_slice(&[0, pps1.len() as u8]);
+        stap1.extend_from_slice(&pps1);
+        d.push_at(Tick::from_millis(380), 30, 36000, false, &stap1);
+        d.push_at(Tick::from_millis(380), 31, 36000, true, &idr1);
+        assert!(d.pop_ready().is_some());
+        assert!(!d.awaiting_refresh());
+        let mut big_sps_a = vec![0x7c, 0x87, 0x42, 0xe0, 0x2a, 0x5a];
+        big_sps_a.extend([0x11; 1400]);
+        let mut big_sps_b = vec![0x7c, 0x07];
+        big_sps_b.extend([0x11; 1400]);
+        let mut big_sps_c = vec![0x7c, 0x47];
+        big_sps_c.extend([0x11; 1300]);
+        d.push_at(Tick::from_millis(390), 32, 39000, false, &big_sps_a);
+        d.push_at(Tick::from_millis(390), 33, 39000, false, &big_sps_b);
+        d.push_at(Tick::from_millis(390), 34, 39000, true, &big_sps_c);
+        let _ = d.pop_ready();
+        d.request_recovery();
+        d.push_at(Tick::from_millis(400), 35, 42000, true, &idr1);
+        assert!(d.pop_ready().is_none());
+        assert!(d.awaiting_refresh());
+        assert!(!is_refresh(&[
+            0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68, 0, 0, 0, 1, 0x65
+        ]));
     }
     #[test]
     fn independent_ssrc_cooldowns_require_config_before_idr() {
