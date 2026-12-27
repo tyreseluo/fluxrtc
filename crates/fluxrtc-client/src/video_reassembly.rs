@@ -6,6 +6,9 @@ pub use crate::MAX_PAYLOAD;
 use fluxrtc_proto::Tick;
 use std::collections::VecDeque;
 pub const MTU: usize = MAX_PAYLOAD;
+/// Standard Ethernet/WebRTC inbound RTP payload ceiling (browsers default to ~1200 B).
+pub const MAX_RTP_PAYLOAD: usize = 1500;
+const MAX_PARAM_SET_BYTES: usize = 4096;
 const REORDER_LIMIT: u16 = 24;
 const HOLD: u64 = 15_000;
 const PLI_INTERVAL: u64 = 250_000;
@@ -138,6 +141,8 @@ pub struct Depacketizer {
     retry_due: Option<Tick>,
     retry_us: u64,
     last_pli: Option<Tick>,
+    cached_sps: Vec<u8>,
+    cached_pps: Vec<u8>,
 }
 
 pub fn is_refresh(annex_b: &[u8]) -> bool {
@@ -262,7 +267,7 @@ impl Depacketizer {
         if gap >= 32768 {
             return;
         }
-        if data.is_empty() || data.len() > MTU {
+        if data.is_empty() || data.len() > MAX_RTP_PAYLOAD {
             self.free_fragments
                 .extend(self.held.drain(..).map(|p| p.data));
             self.reset();
@@ -286,7 +291,7 @@ impl Depacketizer {
                 let mut buffer = self
                     .free_fragments
                     .pop()
-                    .unwrap_or_else(|| Vec::with_capacity(MTU));
+                    .unwrap_or_else(|| Vec::with_capacity(MAX_RTP_PAYLOAD));
                 buffer.clear();
                 buffer.extend_from_slice(data);
                 self.held.insert(
@@ -326,6 +331,7 @@ impl Depacketizer {
             return;
         }
         if !self.damaged {
+            self.capture_parameter_sets_and_backfill_idr();
             let full = self.ready.len() > usize::from(REORDER_LIMIT)
                 || self.ready_bytes + self.frame.capacity() > MAX_READY_BYTES;
             if (full || self.recovering) && !is_refresh(&self.frame) {
@@ -344,6 +350,49 @@ impl Depacketizer {
             }
         }
         self.reset();
+    }
+
+    fn capture_parameter_sets_and_backfill_idr(&mut self) {
+        let (mut has_sps, mut has_pps, mut has_idr) = (false, false, false);
+        for nal in annex_units(&self.frame) {
+            if nal.is_empty() {
+                continue;
+            }
+            match nal[0] & 31 {
+                7 => {
+                    has_sps = true;
+                    if nal.len() <= MAX_PARAM_SET_BYTES && self.cached_sps != nal {
+                        self.cached_sps.clear();
+                        self.cached_sps.extend_from_slice(nal);
+                    }
+                }
+                8 => {
+                    has_pps = true;
+                    if nal.len() <= MAX_PARAM_SET_BYTES && self.cached_pps != nal {
+                        self.cached_pps.clear();
+                        self.cached_pps.extend_from_slice(nal);
+                    }
+                }
+                5 => has_idr = true,
+                _ => {}
+            }
+        }
+        if has_idr
+            && (!has_sps || !has_pps)
+            && !self.cached_sps.is_empty()
+            && !self.cached_pps.is_empty()
+        {
+            let extra = 2 * PREFIX.len() + self.cached_sps.len() + self.cached_pps.len();
+            if self.frame.len() + extra <= MAX_FRAME {
+                let mut combined = Vec::with_capacity(self.frame.len() + extra);
+                combined.extend_from_slice(PREFIX);
+                combined.extend_from_slice(&self.cached_sps);
+                combined.extend_from_slice(PREFIX);
+                combined.extend_from_slice(&self.cached_pps);
+                combined.extend_from_slice(&self.frame);
+                self.frame = combined;
+            }
+        }
     }
 
     fn fits(&mut self, extra: usize) -> bool {
@@ -544,11 +593,49 @@ mod tests {
     }
     #[test]
     fn oversize_and_invalid_fragments_trigger_recovery() {
-        for data in [vec![1; MTU + 1], vec![28, 193, 42], vec![28, 128]] {
+        for data in [
+            vec![1; MAX_RTP_PAYLOAD + 1],
+            vec![28, 193, 42],
+            vec![28, 128],
+        ] {
             let mut d = Depacketizer::default();
             d.push_at(Tick::ZERO, 0, 1, false, &data);
             assert!(d.take_pli_at(Tick::ZERO));
         }
+    }
+    #[test]
+    fn browser_1200_byte_fragments_and_cached_parameter_set_idr_recover() {
+        let mut d = Depacketizer::default();
+        // Browser sends 1,200-byte FU-A fragments (> 1,140 B wire packetizer slice).
+        let mut start = vec![0x7c, 0x85];
+        start.extend([0xab; 1198]);
+        assert_eq!(start.len(), 1200);
+        let mut end = vec![0x7c, 0x45];
+        end.extend([0xcd; 1198]);
+        d.push_at(
+            Tick::ZERO,
+            10,
+            9000,
+            false,
+            &[24, 0, 3, 0x67, 0x42, 0xe0, 0, 2, 0x68, 0xce],
+        );
+        d.push_at(Tick::ZERO, 11, 9000, false, &start);
+        d.push_at(Tick::ZERO, 12, 9000, true, &end);
+        let first = d.pop_ready().expect("1200B browser keyframe");
+        assert!(is_refresh(&first.1));
+
+        // Later loss (seq 13..19 lost) triggers recovery; browser responds with bare IDR
+        // at seq 20..21 using cached SPS/PPS, released once the 15 ms reorder hold expires.
+        d.request_recovery();
+        assert!(d.awaiting_refresh());
+        d.push_at(Tick::from_millis(300), 20, 18000, false, &start);
+        d.push_at(Tick::from_millis(300), 21, 18000, true, &end);
+        d.expire(Tick::from_millis(315));
+        let recovered = d
+            .pop_ready()
+            .expect("bare IDR backfilled from cached SPS/PPS");
+        assert!(!d.awaiting_refresh());
+        assert!(is_refresh(&recovered.1));
     }
     #[test]
     fn independent_ssrc_cooldowns_require_config_before_idr() {

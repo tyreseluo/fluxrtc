@@ -225,7 +225,7 @@ impl Peer {
             .set_ice_lite(ice_lite)
             .set_rtp_mode(true)
             .enable_raw_packets(cfg!(test))
-            .enable_bwe(Some(Bitrate::kbps(1500)))
+            .enable_bwe(Some(Bitrate::kbps(6000)))
             .set_stats_interval(Some(second))
             .set_rtcp_report_interval_audio(second)
             .set_rtcp_report_interval_video(second)
@@ -233,11 +233,16 @@ impl Peer {
             .enable_opus(true, opus_red)
             .enable_g722(true, false)
             .enable_pcmu(true, false)
-            .enable_pcma(true, false)
-            .enable_vp8(true);
+            .enable_pcma(true, false);
+        // Register H.264 before VP8 so mixed native (VideoToolbox/MediaFoundation)
+        // and browser rooms negotiate zero-transcode hardware H.264 by default.
         builder
             .codec_config()
             .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
+        builder
+            .codec_config()
+            .add_h264(110.into(), Some(111.into()), true, 0x42001f);
+        let builder = builder.enable_vp8(true);
         let mut peer = Self {
             key,
             rtc: builder.build(now),
