@@ -221,15 +221,25 @@ fn parse_h264_fmtp(params: &str) -> (u8, u8, u8, u8, bool) {
     (profile, iop, level, mode, asym)
 }
 
-/// Extract per-MID remote Constrained Baseline mode-1 H.264 capability from SDP.
-fn parse_remote_h264_caps(sdp: &str) -> HashMap<Mid, RemoteH264Cap> {
+fn is_constrained_baseline_profile(profile: u8, iop: u8) -> bool {
+    // Match str0m H264ProfileLevel::PROFILES for ConstrainedBaseline (RFC 6184 Table 5):
+    // 0x42 with x1xx0000, 0x4d with 1xxx0000, or 0x58 with 11xx0000.
+    (profile == 0x42 && (iop & 0b0100_1111) == 0b0100_0000)
+        || (profile == 0x4d && (iop & 0b1000_1111) == 0b1000_0000)
+        || (profile == 0x58 && (iop & 0b1100_1111) == 0b1100_0000)
+}
+
+/// Extract per-(MID, PT) remote Constrained Baseline mode-1 H.264 capability from SDP.
+fn parse_remote_h264_caps(sdp: &str) -> (HashSet<Mid>, HashMap<(Mid, u8), RemoteH264Cap>) {
+    let mut video_mids = HashSet::new();
     let mut out = HashMap::new();
     let mut in_video = false;
     let mut mid: Option<Mid> = None;
     let mut m_pts: Vec<u8> = Vec::new();
     let mut h264_pts: HashSet<u8> = HashSet::new();
     let mut fmtps: HashMap<u8, String> = HashMap::new();
-    let flush = |out: &mut HashMap<Mid, RemoteH264Cap>,
+    let flush = |video_mids: &mut HashSet<Mid>,
+                 out: &mut HashMap<(Mid, u8), RemoteH264Cap>,
                  in_video: bool,
                  mid: Option<Mid>,
                  m_pts: &[u8],
@@ -239,36 +249,37 @@ fn parse_remote_h264_caps(sdp: &str) -> HashMap<Mid, RemoteH264Cap> {
             return;
         }
         let Some(mid) = mid else { return };
-        let mut best: Option<(u8, RemoteH264Cap)> = None;
+        video_mids.insert(mid);
         for &pt in m_pts {
             if !h264_pts.contains(&pt) {
                 continue;
             }
             let raw = fmtps.get(&pt).map(String::as_str).unwrap_or("");
             let (profile, iop, level_idc, mode, asymmetry_allowed) = parse_h264_fmtp(raw);
-            // Match Constrained Baseline (0x42 with constraint_set1_flag bit 0x40) mode 1.
-            if profile != 0x42 || (iop & 0x40) == 0 || mode != 1 {
+            if !is_constrained_baseline_profile(profile, iop) || mode != 1 {
                 continue;
             }
-            let dist = level_idc.abs_diff(LOCAL_H264_LEVEL_IDC);
-            if best.is_none_or(|(best_dist, _)| dist < best_dist) {
-                best = Some((
-                    dist,
-                    RemoteH264Cap {
-                        level_idc,
-                        asymmetry_allowed,
-                    },
-                ));
-            }
-        }
-        if let Some((_, cap)) = best {
-            out.insert(mid, cap);
+            out.insert(
+                (mid, pt),
+                RemoteH264Cap {
+                    level_idc,
+                    asymmetry_allowed,
+                },
+            );
         }
     };
     for line in sdp.lines() {
         let trimmed = line.trim_end_matches('\r');
         if let Some(rest) = trimmed.strip_prefix("m=") {
-            flush(&mut out, in_video, mid.take(), &m_pts, &h264_pts, &fmtps);
+            flush(
+                &mut video_mids,
+                &mut out,
+                in_video,
+                mid.take(),
+                &m_pts,
+                &h264_pts,
+                &fmtps,
+            );
             m_pts.clear();
             h264_pts.clear();
             fmtps.clear();
@@ -305,13 +316,21 @@ fn parse_remote_h264_caps(sdp: &str) -> HashMap<Mid, RemoteH264Cap> {
             }
         }
     }
-    flush(&mut out, in_video, mid, &m_pts, &h264_pts, &fmtps);
-    out
+    flush(
+        &mut video_mids,
+        &mut out,
+        in_video,
+        mid,
+        &m_pts,
+        &h264_pts,
+        &fmtps,
+    );
+    (video_mids, out)
 }
 
 /// str0m 0.26 does not narrow H.264 answer levels when `level-asymmetry-allowed`
-/// is omitted or 0 (RFC 6184 §8.2.2). Narrow the answered fmtp line per MID.
-fn narrow_symmetric_h264_answer(answer: &str, caps: &HashMap<Mid, RemoteH264Cap>) -> String {
+/// is omitted or 0 (RFC 6184 §8.2.2). Narrow each answered `(MID, PT)` fmtp line.
+fn narrow_symmetric_h264_answer(answer: &str, caps: &HashMap<(Mid, u8), RemoteH264Cap>) -> String {
     if !caps.values().any(|c| !c.asymmetry_allowed) {
         return answer.to_owned();
     }
@@ -337,10 +356,6 @@ fn narrow_symmetric_h264_answer(answer: &str, caps: &HashMap<Mid, RemoteH264Cap>
         else {
             continue;
         };
-        let Some(cap) = caps.get(&mid).copied().filter(|c| !c.asymmetry_allowed) else {
-            continue;
-        };
-        let negotiated = cap.level_idc.min(LOCAL_H264_LEVEL_IDC);
         let h264_pts: HashSet<u8> = sec
             .iter()
             .filter_map(|l| l.strip_prefix("a=rtpmap:"))
@@ -364,8 +379,16 @@ fn narrow_symmetric_h264_answer(answer: &str, caps: &HashMap<Mid, RemoteH264Cap>
             if !h264_pts.contains(&pt) {
                 continue;
             }
+            let Some(cap) = caps
+                .get(&(mid, pt))
+                .copied()
+                .filter(|c| !c.asymmetry_allowed)
+            else {
+                continue;
+            };
+            let negotiated = cap.level_idc.min(LOCAL_H264_LEVEL_IDC);
             let (profile, iop, _, mode, _) = parse_h264_fmtp(params);
-            if profile == 0x42 && (iop & 0x40) != 0 && mode == 1 {
+            if is_constrained_baseline_profile(profile, iop) && mode == 1 {
                 let kept: Vec<String> = params
                     .split(';')
                     .map(str::trim)
@@ -419,7 +442,7 @@ pub struct Peer {
     recovery: HashMap<Ssrc, red::Recovery>,
     audio_pt: [bool; 128],
     clocks: HashMap<Mid, u32>,
-    remote_h264: HashMap<Mid, RemoteH264Cap>,
+    remote_h264: HashMap<(Mid, u8), RemoteH264Cap>,
     pub dropped_events: u64,
 }
 impl Drop for Peer {
@@ -608,30 +631,41 @@ impl Peer {
         self.offered = signaled_ssrcs(&sdp);
         sdp
     }
+    fn update_remote_h264(
+        &mut self,
+        video_mids: &HashSet<Mid>,
+        caps: HashMap<(Mid, u8), RemoteH264Cap>,
+    ) {
+        self.remote_h264
+            .retain(|(mid, _), _| !video_mids.contains(mid));
+        self.remote_h264.extend(caps);
+        self.remote_h264
+            .retain(|(mid, _), _| self.rtc.media(*mid).is_some_and(|m| !m.stopped()));
+    }
     pub fn answer(&mut self, sdp: &str) -> io::Result<String> {
         if self.pending.is_some() {
             return Err(invalid("pending offer"));
         }
-        let remote_caps = parse_remote_h264_caps(sdp);
+        let (video_mids, remote_caps) = parse_remote_h264_caps(sdp);
         let offer = SdpOffer::from_sdp_string(sdp).map_err(invalid)?;
         let answer = self.rtc.sdp_api().accept_offer(offer);
         self.drain(Instant::now(), None)?;
         let answer = answer.map_err(|e| self.failed_sdp(e))?.to_sdp_string();
         let answer = narrow_symmetric_h264_answer(&answer, &remote_caps);
-        self.remote_h264 = remote_caps;
+        self.update_remote_h264(&video_mids, remote_caps);
         self.reserved = signaled_ssrcs(&answer);
         self.reserved.extend(signaled_ssrcs(sdp));
         self.renegotiated(&answer)?;
         Ok(answer)
     }
     pub fn accept(&mut self, sdp: &str) -> io::Result<()> {
-        let remote_caps = parse_remote_h264_caps(sdp);
+        let (video_mids, remote_caps) = parse_remote_h264_caps(sdp);
         let answer = SdpAnswer::from_sdp_string(sdp).map_err(invalid)?;
         let pending = self.pending.take().ok_or_else(|| invalid("no offer"))?;
         let result = self.rtc.sdp_api().accept_answer(pending, answer);
         self.drain(Instant::now(), None)?;
         result.map_err(|e| self.failed_sdp(e))?;
-        self.remote_h264 = remote_caps;
+        self.update_remote_h264(&video_mids, remote_caps);
         self.reserved = std::mem::take(&mut self.offered);
         self.reserved.extend(signaled_ssrcs(sdp));
         self.renegotiated(sdp)
@@ -733,12 +767,13 @@ impl Peer {
             })
             .ok_or_else(|| invalid("codec not negotiated"))?;
         let ext = media.remote_extmap();
+        let negotiated_pt = *params.pt();
         let h264_cap = (kind(params.spec().codec) == Some(CodecKind::H264))
-            .then(|| self.remote_h264.get(&mid).copied())
+            .then(|| self.remote_h264.get(&(mid, negotiated_pt)).copied())
             .flatten();
         let mut binding = Binding {
             ssrc: 0,
-            pt: *params.pt(),
+            pt: negotiated_pt,
             red_pt: params.red().map(|p| *p),
             audio_level: ext.id_of(Extension::AudioLevel),
             orientation: ext.id_of(Extension::VideoOrientation),
@@ -1513,6 +1548,120 @@ mod tests {
                 .unwrap();
             assert_eq!(binding.h264_level_idc, Some(0x1f));
             assert!(!binding.h264_level_asymmetry);
+        }
+
+        // Tied-distance PTs (PT 102 = 42e034 asym=1 vs PT 104 = 42e032 asym=0, both 1 ordinal step
+        // from Level 5.1 0x33) must use str0m's exact chosen PT (104), narrowing 104 symmetrically.
+        let mut tied = {
+            #[cfg(feature = "hw-crypto")]
+            let provider = str0m::crypto::from_feature_flags();
+            #[cfg(all(not(feature = "hw-crypto"), feature = "pure-rust"))]
+            let provider = rind_str0m::default_provider();
+            let mut b = Rtc::builder()
+                .set_crypto_provider(Arc::new(provider))
+                .clear_codecs();
+            b.codec_config()
+                .add_h264(102.into(), Some(103.into()), true, 0x42e034);
+            b.codec_config()
+                .add_h264(104.into(), Some(105.into()), true, 0x42e032);
+            b.build(now)
+        };
+        let mut change = tied.sdp_api();
+        let mid_tied = change.add_media(
+            MediaKind::Video,
+            Direction::SendRecv,
+            Some("cam".into()),
+            None,
+            None,
+        );
+        let (offer_tied, _) = change.apply().unwrap();
+        let tied_sdp = offer_tied.to_sdp_string().replace(
+            "a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e032",
+            "a=fmtp:104 level-asymmetry-allowed=0;packetization-mode=1;profile-level-id=42e032",
+        );
+        let mut sfu_tied = Peer::new(PeerKey::new(10, 1), true, true, now).unwrap();
+        let ans_tied = sfu_tied.answer(&tied_sdp).unwrap();
+        let binding_tied = sfu_tied
+            .preview_binding_for(mid_tied, None, CodecKind::H264)
+            .unwrap();
+        assert_eq!(binding_tied.pt, 104);
+        assert_eq!(binding_tied.h264_level_idc, Some(0x32));
+        assert!(!binding_tied.h264_level_asymmetry);
+        assert!(
+            ans_tied.contains("a=fmtp:104 packetization-mode=1;profile-level-id=42e032"),
+            "expected narrowed PT 104 in:\n{ans_tied}"
+        );
+
+        // Locked PT 102 (42e01f symmetric) followed by a reoffer adding PT 104 (42e033 asym=1)
+        // must keep PT 102's symmetric 0x1f capability rather than borrowing PT 104's cap.
+        let mut reoffer_peer = build_rtc(0x42e01f, 102, 103, false);
+        let mut change = reoffer_peer.sdp_api();
+        let mid_lock = change.add_media(
+            MediaKind::Video,
+            Direction::SendRecv,
+            Some("cam".into()),
+            None,
+            None,
+        );
+        let (offer1, pending1) = change.apply().unwrap();
+        let offer1_sdp = offer1
+            .to_sdp_string()
+            .replace("level-asymmetry-allowed=1;", "")
+            .replace(";level-asymmetry-allowed=1", "");
+        let mut sfu_lock = Peer::new(PeerKey::new(11, 1), true, true, now).unwrap();
+        let ans1 = sfu_lock.answer(&offer1_sdp).unwrap();
+        reoffer_peer
+            .sdp_api()
+            .accept_answer(pending1, SdpAnswer::from_sdp_string(&ans1).unwrap())
+            .unwrap();
+        let mut change2 = reoffer_peer.sdp_api();
+        change2.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+        let (offer2, _) = change2.apply().unwrap();
+        let offer2_sdp = offer2
+            .to_sdp_string()
+            .replace("level-asymmetry-allowed=1;", "")
+            .replace(";level-asymmetry-allowed=1", "")
+            .replace(
+                "m=video 9 UDP/TLS/RTP/SAVPF 102 103",
+                "m=video 9 UDP/TLS/RTP/SAVPF 102 103 104",
+            )
+            .replace(
+                "a=fmtp:103 apt=102",
+                "a=fmtp:103 apt=102\r\na=rtpmap:104 H264/90000\r\na=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e033",
+            );
+        let ans2 = sfu_lock.answer(&offer2_sdp).unwrap();
+        let binding_lock = sfu_lock
+            .preview_binding_for(mid_lock, None, CodecKind::H264)
+            .unwrap();
+        assert_eq!(binding_lock.pt, 102);
+        assert_eq!(binding_lock.h264_level_idc, Some(0x1f));
+        assert!(!binding_lock.h264_level_asymmetry);
+        assert!(ans2.contains("a=fmtp:102 packetization-mode=1;profile-level-id=42e01f"));
+
+        // RFC 6184 Table 5 Constrained Baseline aliases 4d801f and 58c01f accepted by str0m.
+        for (idx, alias) in [(12, 0x4d801f), (13, 0x58c01f)] {
+            let mut alias_peer = build_rtc(alias, 102, 103, false);
+            let mut change = alias_peer.sdp_api();
+            let mid_alias = change.add_media(
+                MediaKind::Video,
+                Direction::SendRecv,
+                Some("cam".into()),
+                None,
+                None,
+            );
+            let (offer_a, _) = change.apply().unwrap();
+            let offer_a_sdp = offer_a
+                .to_sdp_string()
+                .replace("level-asymmetry-allowed=1;", "")
+                .replace(";level-asymmetry-allowed=1", "");
+            let mut sfu_a = Peer::new(PeerKey::new(idx, 1), true, true, now).unwrap();
+            let ans_a = sfu_a.answer(&offer_a_sdp).unwrap();
+            let b_a = sfu_a
+                .preview_binding_for(mid_alias, None, CodecKind::H264)
+                .unwrap();
+            assert_eq!(b_a.h264_level_idc, Some(0x1f));
+            assert!(!b_a.h264_level_asymmetry);
+            assert!(!ans_a.contains("level-asymmetry-allowed=1"));
         }
 
         // Unconstrained-Baseline-only peer (0x42001f) must NOT be mislabeled onto Constrained Baseline.
