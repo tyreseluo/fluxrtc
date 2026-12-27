@@ -13,6 +13,11 @@ const MAX_RBSP_HEADER_BYTES: usize = 32;
 const MAX_CACHED_PARAM_SETS: usize = 4;
 const REORDER_LIMIT: u16 = 24;
 const HOLD: u64 = 15_000;
+/// str0m 0.26 paces bursts > 63 kB across ~17-40 ms intervals. Extend only
+/// `partial_due` after an ordered contiguous FU-A run; held gaps stay at HOLD.
+const MIN_PACED_FU_FRAGMENTS: u16 = 8;
+const PACED_BURST_HOLD: u64 = 55_000;
+const MAX_PARTIAL_SPAN: u64 = 120_000;
 const PLI_INTERVAL: u64 = 250_000;
 const MAX_RETRY: u64 = 1_000_000;
 pub const MAX_READY_BYTES: usize = 16 * 1024 * 1024;
@@ -301,6 +306,8 @@ pub struct Depacketizer {
     spare: Vec<u8>,
     ready_bytes: usize,
     partial_due: Option<Tick>,
+    au_started: Option<Tick>,
+    ordered_fu_fragments: u16,
     ready: VecDeque<(u32, Vec<u8>)>,
     recovering: bool,
     retry_due: Option<Tick>,
@@ -431,6 +438,8 @@ impl Depacketizer {
         self.damaged = false;
         self.timestamp = None;
         self.partial_due = None;
+        self.au_started = None;
+        self.ordered_fu_fragments = 0;
     }
     pub fn deadline(&self) -> Option<Tick> {
         self.held
@@ -557,12 +566,27 @@ impl Depacketizer {
             self.reset();
         }
         self.timestamp = Some(ts);
+        let start = *self.au_started.get_or_insert(now);
+        let was_fu = self.fu.is_some();
         if !self.damaged && (!self.append(data) || (marker && self.fu.is_some())) {
             self.damaged = true;
             self.request_recovery();
+        } else if !self.damaged && (was_fu || self.fu.is_some()) {
+            self.ordered_fu_fragments = self.ordered_fu_fragments.saturating_add(1);
         }
         if !marker {
-            self.partial_due = Some(now.saturating_add_us(HOLD));
+            let cap = start.saturating_add_us(MAX_PARTIAL_SPAN);
+            if now >= cap {
+                self.reset();
+                self.request_recovery();
+                return;
+            }
+            let window = if !self.damaged && self.ordered_fu_fragments >= MIN_PACED_FU_FRAGMENTS {
+                PACED_BURST_HOLD
+            } else {
+                HOLD
+            };
+            self.partial_due = Some(now.saturating_add_us(window).min(cap));
             return;
         }
         if !self.damaged {
@@ -1277,5 +1301,79 @@ mod tests {
             d.push(Tick::ZERO, 6, 1, true, &[28, 65, 3]),
             Some(vec![0, 0, 0, 1, 1, 2, 3])
         );
+    }
+
+    #[test]
+    fn paced_fu_burst_recovers_reordered_resume_without_extending_gaps_or_pli_retry() {
+        let mut large_idr = Vec::new();
+        large_idr.extend_from_slice(PREFIX);
+        large_idr.extend_from_slice(&test_sps0());
+        large_idr.extend_from_slice(PREFIX);
+        large_idr.extend_from_slice(&test_pps0());
+        large_idr.extend_from_slice(PREFIX);
+        large_idr.extend_from_slice(&test_idr0());
+        large_idr.resize(82_000, 0x5a);
+        let packets = packetize(&large_idr).unwrap();
+        assert!(packets.len() > 64);
+
+        // 1) Burst 0..23 at t=0, reordered 25 at +40ms then 24 at +41ms + remaining packets.
+        let mut d = Depacketizer::default();
+        let t0 = Tick(1_000_000);
+        for (i, pkt) in packets.iter().enumerate().take(24) {
+            d.push_at(t0, i as u16, 90_000, false, pkt);
+        }
+        assert!(!d.take_pli_at(t0.saturating_add_us(40_000)));
+        d.push_at(
+            t0.saturating_add_us(40_000),
+            25,
+            90_000,
+            false,
+            &packets[25],
+        );
+        assert!(!d.take_pli_at(t0.saturating_add_us(40_500)));
+        d.push_at(
+            t0.saturating_add_us(41_000),
+            24,
+            90_000,
+            false,
+            &packets[24],
+        );
+        for (i, pkt) in packets.iter().enumerate().skip(26) {
+            let last = i + 1 == packets.len();
+            let now = if i >= 48 {
+                t0.saturating_add_us(80_000)
+            } else {
+                t0.saturating_add_us(41_000)
+            };
+            d.push_at(now, i as u16, 90_000, last, pkt);
+        }
+        assert!(!d.take_pli_at(t0.saturating_add_us(80_000)));
+        let (ts, assembled) = d.pop_ready().expect("reordered paced 2K IDR must assemble");
+        assert_eq!(ts, 90_000);
+        assert_eq!(assembled, large_idr);
+
+        // 2) Missing seq 100 with FU start 101..=108 sitting in `held` must expire at exact 15 ms HOLD.
+        let mut gapped = Depacketizer::default();
+        gapped.push_at(t0, 99, 3_000, true, &test_sps0());
+        assert_eq!(gapped.pop_ready().map(|(t, _)| t), Some(3_000));
+        for (offset, pkt) in packets.iter().skip(1).take(8).enumerate() {
+            gapped.push_at(t0, 101 + offset as u16, 6_000, false, pkt);
+        }
+        assert_eq!(gapped.deadline(), Some(t0.saturating_add_us(HOLD)));
+        assert!(!gapped.take_pli_at(t0.saturating_add_us(HOLD - 1)));
+        assert!(gapped.take_pli_at(t0.saturating_add_us(HOLD)));
+
+        // 3) Pre-existing PLI retry stays on exact wall-clock 250 ms across a stalled paced AU.
+        let mut retry = Depacketizer::default();
+        retry.request_recovery();
+        assert!(retry.take_pli_at(t0));
+        let due_retry = t0.saturating_add_us(PLI_INTERVAL);
+        for (i, pkt) in packets.iter().enumerate().take(20) {
+            retry.push_at(t0.saturating_add_us(50_000), i as u16, 12_000, false, pkt);
+        }
+        assert!(!retry.take_pli_at(t0.saturating_add_us(90_000)));
+        assert!(!retry.take_pli_at(t0.saturating_add_us(110_000)));
+        assert!(!retry.take_pli_at(Tick(due_retry.0 - 1)));
+        assert!(retry.take_pli_at(due_retry));
     }
 }
