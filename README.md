@@ -1,6 +1,6 @@
 # HVox
 
-[AI Audio Agent & Acoustic Fusion Blueprint](docs/hvox-ai-audio-agent-vision.md) · [Web SDK](packages/client/README.md)
+**English** | [简体中文](README.zh-CN.md) · [AI Audio Agent & Acoustic Fusion Blueprint](docs/hvox-ai-audio-agent-vision.md) · [Web SDK (`@hvox/client`)](packages/client/README.md)
 
 > **Ultra-low-latency pure-Rust WebRTC SFU, anti-fragile weak-network media engine, and in-process zero-copy full-duplex AI Voice Agent runtime.**
 
