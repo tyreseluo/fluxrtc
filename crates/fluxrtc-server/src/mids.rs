@@ -3,7 +3,7 @@
 use crate::{rooms::Room, Error, MediaBackend, Result};
 use std::collections::HashSet;
 
-const MAX_MIDS: usize = 128;
+pub(crate) const MAX_MIDS: usize = 128;
 
 #[derive(Default)]
 struct Section<'a> {
@@ -12,7 +12,7 @@ struct Section<'a> {
     whisper: bool,
 }
 
-fn valid_mid(mid: &str) -> bool {
+pub(crate) fn valid_mid(mid: &str) -> bool {
     !mid.is_empty() && mid.len() <= 64 && mid.bytes().all(|b| b.is_ascii_graphic())
 }
 

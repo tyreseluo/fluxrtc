@@ -13,6 +13,7 @@ pub(crate) struct Lease {
     expires: u64,
 }
 const MAX_TTL_MS: u32 = 60_000;
+const HOST_LEASE_US: u64 = 3_600_000_000;
 pub(crate) struct Scope {
     claims: WhisperGrantClaims,
     // Same order as the signed target_agent_ids. Only the server creates these bindings.
@@ -69,6 +70,31 @@ impl Peer {
 }
 
 impl<B: MediaBackend> Room<B> {
+    /// Host registration creates time-limited leases. Badges are still required
+    /// separately when requesting or activating a private scope.
+    pub fn register_companions(&mut self, owner: &str, ids: &[String], now: u64) -> Result<()> {
+        if ids.is_empty() || ids.len() > MAX_COMPANION_AGENTS_PER_OWNER {
+            return Err(Error::Invalid("invalid_agents"));
+        }
+        let peer = self.peer(owner)?;
+        let mut generations = Vec::with_capacity(ids.len());
+        for (i, id) in ids.iter().enumerate() {
+            if !valid_agent_id(id) || ids[..i].contains(id) {
+                return Err(Error::Invalid("invalid_agents"));
+            }
+            generations.push(
+                peer.leases
+                    .get(id)
+                    .map_or(Some(1), |l| l.generation.checked_add(1))
+                    .ok_or(Error::Busy)?,
+            );
+        }
+        let until = now.saturating_add(HOST_LEASE_US);
+        for (agent, generation) in ids.iter().zip(generations) {
+            self.register_lease(owner, agent, generation, until, now)?;
+        }
+        Ok(())
+    }
     pub fn register_lease(
         &mut self,
         owner: &str,
@@ -77,12 +103,7 @@ impl<B: MediaBackend> Room<B> {
         expires: u64,
         now: u64,
     ) -> Result<()> {
-        if agent.is_empty()
-            || agent.trim() != agent
-            || agent.chars().any(char::is_control)
-            || agent.chars().count() > MAX_AGENT_ID_CHARS
-            || expires < now
-        {
+        if !valid_agent_id(agent) || expires < now {
             return Err(Error::Invalid("invalid_lease"));
         }
         let peer = self.peer(owner)?;
@@ -257,4 +278,11 @@ impl<B: MediaBackend> Room<B> {
             self.revoke(&id);
         }
     }
+}
+
+fn valid_agent_id(agent: &str) -> bool {
+    !agent.is_empty()
+        && agent.trim() == agent
+        && !agent.chars().any(char::is_control)
+        && agent.chars().count() <= MAX_AGENT_ID_CHARS
 }

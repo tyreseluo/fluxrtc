@@ -992,3 +992,120 @@ async fn pending_and_dismissed_revisions_replace_receipts_but_approved_is_final(
     assert!(room.propose(p).is_err());
     assert_eq!(app.server.metrics().proposals_approved, 1);
 }
+
+#[tokio::test]
+async fn browser_preflight_and_single_node_region_discovery() {
+    let app = App::start().await;
+    let url = format!("{}/api/v1/rooms/demo/companions", app.base);
+    let preflight = app
+        .client
+        .request(reqwest::Method::OPTIONS, &url)
+        .header("origin", "https://browser.example")
+        .header("access-control-request-method", "POST")
+        .header(
+            "access-control-request-headers",
+            "authorization, content-type",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), 204);
+    for (name, value) in [
+        ("access-control-allow-origin", "*"),
+        ("access-control-allow-methods", "GET, POST, OPTIONS"),
+        (
+            "access-control-allow-headers",
+            "authorization, content-type",
+        ),
+    ] {
+        assert_eq!(preflight.headers()[name], value)
+    }
+    let response = app
+        .client
+        .get(format!("{}/api/v1/regions", app.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["access-control-allow-origin"], "*");
+    let directory = response.json::<RegionDirectoryResponse>().await.unwrap();
+    assert_eq!(directory.canonical_base_url, app.base);
+    assert_eq!(
+        directory.edges,
+        vec![RegionEdgeInfo {
+            id: directory.current_node_id,
+            label: directory.current_node_label,
+            api_base_url: app.base.clone()
+        }]
+    );
+    let failure = app
+        .client
+        .post(url)
+        .json(&json!({"peer_id":"none","agent_ids":["bot"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failure.status(), 403);
+    assert_eq!(failure.headers()["access-control-allow-origin"], "*");
+}
+
+#[tokio::test]
+async fn media_changes_are_broadcast_and_persist_in_welcome() {
+    let app = App::start().await;
+    let (owner, mut a) = app.connect().await;
+    let (_, mut b) = app.connect().await;
+    send(&mut a, json!({"type":"update_media_state","audio_muted":true,"video_muted":true,"screen_sharing":true})).await;
+    let expected = FluxServerMsg::PeerMediaUpdated {
+        peer_id: owner.clone(),
+        audio_muted: true,
+        video_muted: true,
+        screen_sharing: true,
+    };
+    assert_eq!(
+        serde_json::from_value::<FluxServerMsg>(recv(&mut b, "peer_media_updated").await).unwrap(),
+        expected
+    );
+    let (_, welcome) = auth(&app.join().await).await;
+    let FluxServerMsg::Welcome { participants, .. } = serde_json::from_value(welcome).unwrap()
+    else {
+        panic!("expected welcome")
+    };
+    let p = participants.iter().find(|p| p.peer_id == owner).unwrap();
+    assert!(p.audio_muted && p.video_muted && p.screen_sharing);
+}
+
+#[tokio::test]
+async fn custom_region_directory_preserves_canonical_and_edge_urls() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen = listener.local_addr().unwrap();
+    let directory = RegionDirectoryResponse {
+        canonical_base_url: "https://rtc.example".into(),
+        current_node_id: "west".into(),
+        current_node_label: "West".into(),
+        edges: vec![RegionEdgeInfo {
+            id: "east".into(),
+            label: "East".into(),
+            api_base_url: "https://east.example".into(),
+        }],
+    };
+    let server = FluxServer::new(ServerConfig {
+        listen,
+        regions: Some(directory.clone()),
+        ..Default::default()
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, server.router()).await.unwrap() });
+    let response = Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://{listen}/api/v1/regions"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.json::<RegionDirectoryResponse>().await.unwrap(),
+        directory
+    );
+    task.abort();
+}

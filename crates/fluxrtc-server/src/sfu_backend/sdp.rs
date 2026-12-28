@@ -4,6 +4,7 @@ use std::collections::HashSet;
 pub(super) struct Leg {
     pub mid: Mid,
     pub video: bool,
+    pub presentation: bool,
     pub receiving: bool,
     pub sending: bool,
     pub codecs: Vec<CodecKind>,
@@ -11,7 +12,8 @@ pub(super) struct Leg {
 pub(super) fn legs(sdp: &str) -> Result<Vec<Leg>> {
     let mut result = Vec::new();
     for part in sdp.split("\nm=").skip(1) {
-        let mut lines = part.lines();
+        // Splitting on LF leaves the final CR of non-final sections.
+        let mut lines = part.trim_end_matches('\r').lines();
         let mut fields = lines.next().unwrap_or("").split_ascii_whitespace();
         let kind = fields.next();
         if !matches!(kind, Some("audio" | "video")) || fields.next() == Some("0") {
@@ -21,7 +23,17 @@ pub(super) fn legs(sdp: &str) -> Result<Vec<Leg>> {
         let mut mid = None;
         let (mut sending, mut receiving) = (true, true);
         let mut codecs = Vec::new();
+        let mut presentation = false;
         for line in lines {
+            let stream = line.strip_prefix("a=msid:").or_else(|| {
+                line.strip_prefix("a=ssrc:")?
+                    .split_once(" msid:")
+                    .map(|(_, msid)| msid)
+            });
+            presentation |= line == "a=content:slides"
+                || stream
+                    .and_then(|s| s.split_ascii_whitespace().next())
+                    .is_some_and(|s| s.ends_with("-screen"));
             if let Some(s) = line.strip_prefix("a=mid:") {
                 let m = Mid::from(s);
                 // str0m canonicalizes invalid or oversized identifiers. Reject
@@ -60,6 +72,7 @@ pub(super) fn legs(sdp: &str) -> Result<Vec<Leg>> {
         result.push(Leg {
             mid: mid.ok_or(Error::Invalid("missing_mid"))?,
             video: kind == Some("video"),
+            presentation,
             sending,
             receiving,
             codecs,
@@ -78,7 +91,7 @@ pub(super) fn capture_offer(sdp: String, reserved: &HashSet<String>) -> String {
     out.push_str(sections.next().unwrap_or_default());
     for section in sections {
         out.push_str("\nm=");
-        let mut lines = section.lines();
+        let mut lines = section.trim_end_matches('\r').lines();
         let m = lines.next().unwrap_or_default();
         let mid = lines.clone().find_map(|l| l.strip_prefix("a=mid:"));
         let codec = lines
@@ -118,4 +131,41 @@ pub(super) fn capture_offer(sdp: String, reserved: &HashSet<String>) -> String {
         }
     }
     out
+}
+
+/// str0m carries the stream ID across reoffers, but does not generate content hints.
+pub(super) fn slides(sdp: String, screens: &HashSet<Mid>) -> String {
+    if screens.is_empty() {
+        return sdp;
+    }
+    let mut out = String::with_capacity(sdp.len() + screens.len() * 18);
+    for line in sdp.lines() {
+        out.push_str(line);
+        out.push_str("\r\n");
+        if line
+            .strip_prefix("a=mid:")
+            .is_some_and(|mid| screens.contains(&Mid::from(mid)))
+        {
+            out.push_str("a=content:slides\r\n");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presentation_is_scoped_to_the_hinted_media_section() {
+        let sdp="v=0\r\nm=video 9 RTP/AVP 96\r\na=mid:0\r\na=content:slides\r\nm=video 9 RTP/AVP 96\r\na=mid:1\r\na=msid:alice-screen track\r\nm=video 9 RTP/AVP 96\r\na=mid:2\r\na=msid:alice track\r\nm=video 9 RTP/AVP 96\r\na=mid:3\r\na=ssrc:42 msid:bob-screen camera\r\n";
+        assert_eq!(
+            legs(sdp)
+                .unwrap()
+                .iter()
+                .map(|l| l.presentation)
+                .collect::<Vec<_>>(),
+            [true, true, false, true]
+        );
+    }
 }

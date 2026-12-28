@@ -23,6 +23,13 @@ fn parse(text: &str) -> Result<Client> {
 }
 
 impl<B: MediaBackend> Room<B> {
+    fn flush_feedback(&mut self, now: u64) {
+        for effect in self.backend.feedback() {
+            // A closed destination must not suppress another peer's offer.
+            let _ = self.emit(effect, now);
+        }
+    }
+
     fn message(
         &mut self,
         id: &str,
@@ -37,6 +44,42 @@ impl<B: MediaBackend> Room<B> {
                 client_ts_us,
                 server_ts_us: now,
             }),
+            Client::UpdateMediaState {
+                audio_muted,
+                video_muted,
+                screen_sharing,
+                presentation_mids,
+            } => {
+                if presentation_mids.len() > crate::mids::MAX_MIDS
+                    || presentation_mids
+                        .iter()
+                        .any(|mid| !crate::mids::valid_mid(mid))
+                {
+                    return Err(Error::Invalid("invalid_mid"));
+                }
+                for effect in self.backend.signal(
+                    id,
+                    Client::UpdateMediaState {
+                        audio_muted,
+                        video_muted,
+                        screen_sharing,
+                        presentation_mids,
+                    },
+                )? {
+                    self.emit(effect, now)?;
+                }
+                let p = &mut self.peer(id)?.summary;
+                p.audio_muted = audio_muted;
+                p.video_muted = video_muted;
+                p.screen_sharing = screen_sharing;
+                self.broadcast(Event::PeerMediaUpdated {
+                    peer_id: id.to_owned(),
+                    audio_muted,
+                    video_muted,
+                    screen_sharing,
+                });
+                Ok(())
+            }
             Client::UpdateCompanions { companions } => {
                 let companions = sanitize_companions(&companions);
                 let p = self
@@ -179,9 +222,7 @@ pub(crate) async fn serve<B: MediaBackend>(server: FluxServer<B>, mut socket: We
             _ = &mut conn.closed => break,
             _ = timer.tick() => {
                 if conn.handle.access(|room, now| {
-                    for effect in room.backend.feedback() {
-                        let _ = room.emit(effect, now);
-                    }
+                    room.flush_feedback(now);
                     Ok(())
                 }).is_err() {
                     break;
@@ -202,6 +243,9 @@ pub(crate) async fn serve<B: MediaBackend>(server: FluxServer<B>, mut socket: We
                 };
                 let result = conn.handle.access(|room, now| {
                     let reply = data.and_then(|msg| room.message(&conn.peer, msg, &server.0.signer, now));
+                    // Deliver any mappings and next offer after the synchronous
+                    // answer, before another inbound negotiation can overtake it.
+                    room.flush_feedback(now);
                     if let Err(e) = reply {
                         room.peer(&conn.peer)?.send(error(e))?;
                     }

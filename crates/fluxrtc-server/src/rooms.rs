@@ -359,7 +359,10 @@ impl<B: MediaBackend> Room<B> {
         if self.peers.is_empty()
             || !matches!(
                 event,
-                Event::PeerJoined { .. } | Event::PeerLeft { .. } | Event::CompanionsUpdated { .. }
+                Event::PeerJoined { .. }
+                    | Event::PeerMediaUpdated { .. }
+                    | Event::PeerLeft { .. }
+                    | Event::CompanionsUpdated { .. }
             )
         {
             return;

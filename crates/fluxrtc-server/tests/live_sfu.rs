@@ -64,7 +64,7 @@ impl App {
         // Exercise a nonzero Mux shard and its distinct router-local RoomKey.
         for id in ["other", "live"] {
             http.post(format!("http://{listen}/api/v1/rooms"))
-                .json(&serde_json::json!({"room_id":id}))
+                .json(&serde_json::json!({"room_id":id,"host_passcode":"host-secret"}))
                 .send()
                 .await
                 .unwrap()
@@ -185,6 +185,16 @@ impl Client {
             .unwrap();
     }
     async fn recv(&mut self) -> FluxServerMsg {
+        loop {
+            match self.next_signal().await {
+                FluxServerMsg::DownlinkMapped { .. } | FluxServerMsg::DownlinkUnmapped { .. } => {
+                    continue
+                }
+                other => return other,
+            }
+        }
+    }
+    async fn next_signal(&mut self) -> FluxServerMsg {
         timeout(Duration::from_secs(4), async {
             loop {
                 let v = self.ws.next().await.unwrap().unwrap();
@@ -745,4 +755,286 @@ async fn advertised_addresses_and_independent_ports_reach_sdp() {
             );
         }
     }
+}
+
+/// Answer one server offer at a time, just like a browser with no spare m-lines.
+async fn receive_public(c: &mut Client, publisher: &str) -> (String, u64) {
+    let mut generation = 0;
+    let mut offers = 0;
+    let mut mappings = std::collections::HashMap::new();
+    let mut latest = String::new();
+    while mappings.len() < 3 {
+        match c.next_signal().await {
+            FluxServerMsg::SdpOffer { sdp } => {
+                offers += 1;
+                assert!(offers <= 3, "unexpected repeated negotiation");
+                let answer = c.peer.answer(&sdp).unwrap();
+                latest = sdp;
+                c.send(FluxClientMsg::SdpAnswer { sdp: answer }).await;
+            }
+            FluxServerMsg::DownlinkMapped {
+                mid,
+                publisher_id,
+                kind,
+                stream_id,
+                generation: next,
+            } => {
+                assert!(next > generation);
+                generation = next;
+                assert_eq!(publisher_id, publisher);
+                let screen = kind == MediaKind::ScreenShare;
+                let expected = if screen {
+                    format!("{publisher}-screen")
+                } else {
+                    publisher.to_owned()
+                };
+                assert_eq!(stream_id, expected);
+                let section = latest
+                    .split("\nm=")
+                    .find(|s| s.lines().any(|l| l == format!("a=mid:{mid}")))
+                    .unwrap();
+                assert!(section.lines().any(|l| l == "a=sendonly"));
+                assert!(
+                    section
+                        .lines()
+                        .any(|l| l.starts_with(&format!("a=msid:{expected} "))),
+                    "missing {expected}: {section}"
+                );
+                assert_eq!(section.lines().any(|l| l == "a=content:slides"), screen);
+                assert!(mappings.insert(kind, mid).is_none());
+            }
+            m => panic!("unexpected signal {m:?}"),
+        }
+    }
+    assert_eq!(offers, 3);
+    assert!(mappings.contains_key(&MediaKind::Audio));
+    assert!(mappings.contains_key(&MediaKind::Camera));
+    (
+        mappings.remove(&MediaKind::ScreenShare).unwrap(),
+        generation,
+    )
+}
+
+#[tokio::test]
+async fn three_send_only_peers_negotiate_attributed_downstreams_and_unmap() {
+    let app = App::start().await;
+    let mut a = app.client("alice", 1).await;
+    let mut b = app.client("bob", 2).await;
+    let mut c = app.client("clara", 3).await;
+    let mic = a.add(Kind::Audio, Direction::SendOnly, "mic").await;
+    let cam = a.add(Kind::Video, Direction::SendOnly, "camera").await;
+    let screen = a.add(Kind::Video, Direction::SendOnly, "opaque").await;
+    b.add(Kind::Audio, Direction::SendOnly, "bob").await;
+    c.add(Kind::Audio, Direction::SendOnly, "clara").await;
+    a.send(FluxClientMsg::UpdateMediaState {
+        audio_muted: false,
+        video_muted: false,
+        screen_sharing: true,
+        presentation_mids: vec![screen.to_string()],
+    })
+    .await;
+    for peer in [&mut a, &mut b, &mut c] {
+        assert!(matches!(
+            peer.recv().await,
+            FluxServerMsg::PeerMediaUpdated {
+                screen_sharing: true,
+                audio_muted: false,
+                video_muted: false,
+                ..
+            }
+        ));
+    }
+    let mut mic = a.bind(mic, 0, CodecKind::Opus);
+    let mut cam = a.bind(cam, 1, CodecKind::H264);
+    let mut screen = a.bind(screen, 2, CodecKind::H264);
+    for _ in 0..1000 {
+        c.step().await;
+        pump(&mut a, &mut b).await;
+        if a.peer.connected() && b.peer.connected() && c.peer.connected() {
+            break;
+        }
+    }
+    assert!(a.peer.connected() && b.peer.connected() && c.peer.connected());
+    for _ in 0..8 {
+        a.publish(&mut mic, OPUS);
+        a.publish(&mut cam, IDR);
+        a.publish(&mut screen, IDR);
+        c.step().await;
+        pump(&mut a, &mut b).await;
+    }
+    let ((mid, generation), _) =
+        tokio::join!(receive_public(&mut b, &a.id), receive_public(&mut c, &a.id));
+    for _ in 0..100 {
+        a.publish(&mut mic, OPUS);
+        a.publish(&mut cam, IDR);
+        a.publish(&mut screen, IDR);
+        c.step().await;
+        pump(&mut a, &mut b).await;
+        if [&b, &c]
+            .iter()
+            .all(|p| p.seen.iter().any(|(_, p)| p == OPUS) && p.seen.iter().any(|(_, p)| p == IDR))
+        {
+            break;
+        }
+    }
+    for p in [&b, &c] {
+        assert!(p.seen.iter().any(|(_, p)| p == OPUS));
+        assert!(p.seen.iter().any(|(_, p)| p == IDR));
+    }
+    let subscribe = |layer| FluxClientMsg::SetSubscription {
+        publisher_id: a.id.clone(),
+        kind: MediaKind::ScreenShare,
+        layer,
+    };
+    b.send(subscribe(None)).await;
+    let FluxServerMsg::DownlinkUnmapped {
+        mid: old,
+        generation: removed,
+    } = b.next_signal().await
+    else {
+        panic!("expected unmapping")
+    };
+    assert_eq!(old, mid);
+    assert!(removed > generation);
+    b.send(subscribe(Some(QualityLayer::High))).await;
+    assert!(
+        matches!(b.next_signal().await,FluxServerMsg::DownlinkMapped{mid:again,generation:next,kind:MediaKind::ScreenShare,..} if again==mid && next>removed)
+    );
+}
+
+#[tokio::test]
+async fn host_registration_before_whisper_offer_and_explicit_cancel() {
+    let app = App::start().await;
+    let mut a = app.client("owner", 1).await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!(
+        "http://{}/api/v1/rooms/live/companions",
+        app.server.config().listen
+    );
+    let register = |secret: &str| {
+        http.post(&url)
+            .bearer_auth(secret)
+            .json(&serde_json::json!({"peer_id":a.id,"agent_ids":["assistant"]}))
+    };
+    assert_eq!(register("not-host").send().await.unwrap().status(), 403);
+    assert_eq!(register("host-secret").send().await.unwrap().status(), 204);
+    let (mid, sdp) = a
+        .peer
+        .offer(Kind::Audio, Direction::SendOnly, "opaque".into())
+        .unwrap();
+    a.send(FluxClientMsg::RequestWhisperGrant {
+        request_id: 5,
+        dedicated_mid: mid.to_string(),
+        target_agent_ids: vec!["assistant".into()],
+        ttl_ms: 30000,
+    })
+    .await;
+    let FluxServerMsg::WhisperGrantIssued {
+        grant,
+        scope_epoch,
+        request_id: 5,
+        ..
+    } = a.recv().await
+    else {
+        panic!("expected grant")
+    };
+    let answer = a.renegotiate(sdp).await;
+    a.peer.accept(&answer).unwrap();
+    a.send(FluxClientMsg::ActivateWhisperTrack {
+        request_id: 5,
+        grant,
+        dedicated_mid: mid.to_string(),
+    })
+    .await;
+    assert!(
+        matches!(a.recv().await,FluxServerMsg::WhisperTrackActivated{scope_epoch:e,..} if e==scope_epoch)
+    );
+    a.send(FluxClientMsg::CancelAgentTurn {
+        reason: "stop".into(),
+    })
+    .await;
+    assert_eq!(
+        a.recv().await,
+        FluxServerMsg::AgentTurnCancelled {
+            reason: "stop".into()
+        }
+    );
+    let stats = app
+        .room
+        .inspect_backend(|backend| backend.tap_stats(&a.id, "assistant").unwrap())
+        .unwrap();
+    assert_eq!(stats.cancelled_turns, 1);
+    a.send(FluxClientMsg::RevokeWhisperScope { scope_epoch })
+        .await;
+    assert_eq!(
+        a.recv().await,
+        FluxServerMsg::WhisperScopeRevoked { scope_epoch }
+    );
+}
+
+async fn answer_two_publishers(c: &mut Client, remote: [String; 2]) {
+    let mut publishers = std::collections::HashSet::new();
+    let mut mids = std::collections::HashSet::new();
+    let mut last = 0;
+    let mut offers = 0;
+    while publishers.len() < 2 {
+        match c.next_signal().await {
+            FluxServerMsg::SdpOffer { sdp } => {
+                offers += 1;
+                assert_eq!(offers, publishers.len() + 1);
+                let answer = c.peer.answer(&sdp).unwrap();
+                c.send(FluxClientMsg::SdpAnswer { sdp: answer }).await;
+            }
+            FluxServerMsg::DownlinkMapped {
+                mid,
+                publisher_id,
+                kind: MediaKind::Audio,
+                stream_id,
+                generation,
+            } => {
+                assert!(remote.contains(&publisher_id));
+                assert_eq!(stream_id, publisher_id);
+                assert!(publishers.insert(publisher_id));
+                assert!(mids.insert(mid));
+                assert!(generation > last);
+                last = generation;
+            }
+            other => panic!("unexpected mapping {other:?}"),
+        }
+    }
+    assert_eq!(offers, 2);
+}
+
+#[tokio::test]
+async fn three_simultaneous_publishers_get_distinct_mids_for_each_other() {
+    let app = App::start().await;
+    let mut a = app.client("a", 1).await;
+    let mut b = app.client("b", 2).await;
+    let mut c = app.client("c", 3).await;
+    let mut tracks = Vec::new();
+    for client in [&mut a, &mut b, &mut c] {
+        let mid = client.add(Kind::Audio, Direction::SendOnly, "mic").await;
+        tracks.push(client.bind(mid, 0, CodecKind::Opus));
+    }
+    for _ in 0..1000 {
+        c.step().await;
+        pump(&mut a, &mut b).await;
+        if a.peer.connected() && b.peer.connected() && c.peer.connected() {
+            break;
+        }
+    }
+    assert!(a.peer.connected() && b.peer.connected() && c.peer.connected());
+    for _ in 0..5 {
+        for (client, track) in [&mut a, &mut b, &mut c].into_iter().zip(&mut tracks) {
+            client.publish(track, OPUS);
+            client.step().await;
+        }
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    let (aid, bid, cid) = (a.id.clone(), b.id.clone(), c.id.clone());
+    tokio::join!(
+        answer_two_publishers(&mut a, [bid.clone(), cid.clone()]),
+        answer_two_publishers(&mut b, [aid.clone(), cid]),
+        answer_two_publishers(&mut c, [aid, bid]),
+    );
 }

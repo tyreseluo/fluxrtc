@@ -7,6 +7,7 @@ use fluxrtc_core::ScopedEdgeTap;
 pub struct TapStats {
     pub authorized_packets: u64,
     pub pcm_frames: u64,
+    pub cancelled_turns: u64,
     pub last_epoch: ScopeEpoch,
     pub last_downlink: Option<DownlinkKey>,
 }
@@ -79,6 +80,12 @@ impl Agent {
         self.session =
             Some(AgentSession::new(stream, injector).map_err(|_| Error::Invalid("agent_session"))?);
         Ok(())
+    }
+    pub fn cancel(&mut self, now: Tick) {
+        if let Some(session) = &mut self.session {
+            session.cancel(BargeInReason::ExplicitUserCancel, now);
+            self.stats.cancelled_turns += 1;
+        }
     }
     pub fn stop(&mut self, epoch: ScopeEpoch, now: Tick) {
         if self

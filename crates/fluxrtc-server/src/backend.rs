@@ -39,7 +39,7 @@ pub trait MediaBackend: Send + 'static {
     /// Mark this audio MID private before handling SDP. Drop its media unless
     /// activated with a verified grant. Revocation must never make it public.
     fn reserve_private_mid(&mut self, peer_id: &str, mid: &str) -> Result<()>;
-    /// SDP, ICE, subscription and cancel-turn messages only.
+    /// SDP, ICE, media state, subscription and cancel-turn messages.
     fn signal(&mut self, peer_id: &str, message: FluxClientMsg) -> Result<Vec<MediaEffect>>;
     /// Enforce the verified expiry at packet time, even if control I/O stalls.
     fn activate(&mut self, grant: VerifiedWhisperGrant, generations: &[u64]) -> Result<()>;

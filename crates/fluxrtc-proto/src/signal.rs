@@ -169,6 +169,13 @@ pub enum FluxClientMsg {
         kind: MediaKind,
         layer: Option<QualityLayer>,
     },
+    UpdateMediaState {
+        audio_muted: bool,
+        video_muted: bool,
+        screen_sharing: bool,
+        #[serde(default)]
+        presentation_mids: Vec<String>,
+    },
     UpdateCompanions {
         companions: Vec<CompanionBadge>,
     },
@@ -221,6 +228,26 @@ pub enum FluxServerMsg {
     PeerLeft {
         peer_id: String,
     },
+    PeerMediaUpdated {
+        peer_id: String,
+        audio_muted: bool,
+        video_muted: bool,
+        screen_sharing: bool,
+    },
+    DownlinkMapped {
+        mid: String,
+        publisher_id: String,
+        kind: MediaKind,
+        stream_id: String,
+        generation: u64,
+    },
+    DownlinkUnmapped {
+        mid: String,
+        generation: u64,
+    },
+    AgentTurnCancelled {
+        reason: String,
+    },
     CompanionsUpdated {
         peer_id: String,
         companion_count: usize,
@@ -268,4 +295,19 @@ pub enum FluxServerMsg {
         code: String,
         message: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionEdgeInfo {
+    pub id: String,
+    pub label: String,
+    pub api_base_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionDirectoryResponse {
+    pub canonical_base_url: String,
+    pub current_node_id: String,
+    pub current_node_label: String,
+    pub edges: Vec<RegionEdgeInfo>,
 }

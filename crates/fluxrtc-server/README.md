@@ -38,9 +38,18 @@ The authenticated subject must come from the application's identity provider.
   ICE address. Set `--udp-port` (default 7882), `--tcp-port` (default 7881)
   and `--turn-port` (default 3478) independently. Use zero for ephemeral
   ports. Read the assigned ports from `server.config()` or `/healthz`.
-- Each media shard owns one router. Send a client SDP offer with a receive
-  transceiver per desired downstream track. Compatible public streams are
-  subscribed automatically. A `SetSubscription` with a null layer disables
+- GET `/api/v1/regions` returns the current node and available edges. Set
+  `ServerConfig.regions` or pass the full JSON directory via `FLUXRTC_REGIONS`
+  to override the single-node default. The HTTP router accepts cross-origin
+  GET and POST requests with authorization and JSON content headers.
+- Each media shard owns one router. Negotiate the initial SDP from the client.
+  The live server reuses compatible downstream sections or sends a new
+  `SdpOffer` for each missing track. Answer each offer before starting another
+  negotiation. Apply `DownlinkMapped` and `DownlinkUnmapped` in increasing
+  generation order on the current connection. Identify publishers by MID.
+  Declare screen MIDs in `UpdateMediaState.presentation_mids` and use
+  `PeerMediaUpdated` to update roster flags.
+  A `SetSubscription` with a null layer disables
   that source and media kind. A new subscription attempts a complete cached
   video GOP. On a cache miss the publisher gets a layer demand with the
   packet-loss recovery reason and an RTCP keyframe request on the source MID/RID.
@@ -59,6 +68,12 @@ The authenticated subject must come from the application's identity provider.
   requires a higher generation. Rotation, expiry, and
   `revoke_companion_lease(owner_peer_id, agent_id, generation)` invalidate
   dependent scopes. A grant lasts at most 60 seconds and cannot outlive a target.
+- A trusted host backend can also POST `peer_id` and an `agent_ids` array to
+  `/api/v1/rooms/{room_id}/companions` with the host passcode as a bearer
+  credential. Each registration grants a one-hour lease and rotates any
+  previous generation. Keep this credential out of participant clients.
+  In live mode `CancelAgentTurn` interrupts the sender's agent sessions and
+  returns `AgentTurnCancelled` without revoking the active scope.
 - Reserve a dedicated audio MID by requesting a whisper grant before SDP or
   by tagging an audio stream or track ID with the `-whisper` suffix in SDP.
   Both negotiation directions retain the MID classification. The adapter's

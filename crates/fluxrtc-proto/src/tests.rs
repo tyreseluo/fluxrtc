@@ -201,3 +201,20 @@ fn companion_sanitizer_trims_dedupes_and_caps() {
     assert_eq!(clean[0].agent_id, "a1");
     assert_eq!(clean[0].display_name, "Researcher");
 }
+
+#[test]
+fn browser_v1_media_and_mapping_wire_contract() {
+    let legacy = serde_json::json!({"type":"update_media_state","audio_muted":true,"video_muted":false,"screen_sharing":false});
+    assert!(
+        matches!(serde_json::from_value::<FluxClientMsg>(legacy).unwrap(),FluxClientMsg::UpdateMediaState{presentation_mids,..} if presentation_mids.is_empty())
+    );
+    for json in [
+        serde_json::json!({"type":"peer_media_updated","peer_id":"p","audio_muted":true,"video_muted":false,"screen_sharing":true}),
+        serde_json::json!({"type":"downlink_mapped","mid":"5","publisher_id":"p","kind":"screen_share","stream_id":"p-screen","generation":1}),
+        serde_json::json!({"type":"downlink_unmapped","mid":"5","generation":2}),
+        serde_json::json!({"type":"agent_turn_cancelled","reason":"stop"}),
+    ] {
+        let message: FluxServerMsg = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(message).unwrap(), json);
+    }
+}

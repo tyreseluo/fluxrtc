@@ -3,7 +3,7 @@ use base64::{
     Engine,
 };
 use clap::Parser;
-use fluxrtc_proto::IceServerConfig;
+use fluxrtc_proto::{IceServerConfig, RegionDirectoryResponse, RegionEdgeInfo};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::{
@@ -23,6 +23,9 @@ pub struct ServerConfig {
     pub workers: NonZeroUsize,
     #[arg(long, env = "FLUXRTC_WS_URL")]
     pub ws_url: Option<String>,
+    /// JSON directory for multi-region deployments and reverse proxies.
+    #[arg(long, env="FLUXRTC_REGIONS", value_parser=parse_regions)]
+    pub regions: Option<RegionDirectoryResponse>,
     #[arg(
         long = "advertised-ip",
         visible_alias = "advertised-ips",
@@ -75,6 +78,7 @@ impl Default for ServerConfig {
             workers: NonZeroUsize::MIN,
             advertised_ips: vec![IpAddr::from([127, 0, 0, 1])],
             ws_url: None,
+            regions: None,
             udp_mux_port: 7882,
             ice_tcp_port: 7881,
             stun_turn_port: 3478,
@@ -102,7 +106,38 @@ pub(crate) fn mac(key: &str, bytes: &[u8]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
+fn parse_regions(raw: &str) -> Result<RegionDirectoryResponse, serde_json::Error> {
+    serde_json::from_str(raw)
+}
+
 impl ServerConfig {
+    pub fn region_directory(&self) -> RegionDirectoryResponse {
+        if let Some(regions) = &self.regions {
+            return regions.clone();
+        }
+        let base = self
+            .ws_url
+            .as_deref()
+            .and_then(|url| url.strip_suffix("/api/v1/ws"))
+            .and_then(|origin| {
+                origin
+                    .strip_prefix("ws")
+                    .map(|suffix| format!("http{suffix}"))
+            })
+            .unwrap_or_else(|| format!("http://{}", self.listen));
+        let edge = RegionEdgeInfo {
+            id: "local".into(),
+            label: "Local".into(),
+            api_base_url: base.clone(),
+        };
+        RegionDirectoryResponse {
+            canonical_base_url: base,
+            current_node_id: edge.id.clone(),
+            current_node_label: edge.label.clone(),
+            edges: vec![edge],
+        }
+    }
+
     pub(crate) fn ice_servers(&self, peer: &str, now_us: u64) -> Vec<IceServerConfig> {
         let username = format!("{}:{peer}", now_us / 1_000_000 + 3600);
         // TURN REST uses base64(HMAC-SHA1(secret, "expiry:peer_id")).

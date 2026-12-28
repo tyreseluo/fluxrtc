@@ -1,13 +1,32 @@
 use super::{
     agent::{Agent, EdgeTap},
-    sdp::{capture_offer, legs, Leg},
+    sdp::{capture_offer, legs, slides, Leg},
     video::VideoState,
     *,
 };
 use fluxrtc_core::SubscriptionOptions;
-use fluxrtc_transport::str0m::{media::Mid, Candidate, Event};
+use fluxrtc_transport::str0m::{
+    media::{Direction, MediaKind as RtcKind, Mid},
+    Candidate, Event,
+};
 use fluxrtc_transport::Peer;
 use std::collections::{hash_map::Entry, HashSet};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Source {
+    publisher: PeerKey,
+    mid: Mid,
+    kind: MediaKind,
+}
+impl Source {
+    fn stream_id(self, id: &str) -> String {
+        if self.kind == MediaKind::ScreenShare {
+            format!("{id}-screen")
+        } else {
+            id.to_owned()
+        }
+    }
+}
 
 struct Member {
     id: String,
@@ -16,6 +35,58 @@ struct Member {
     subscriptions: HashMap<(PeerKey, MediaKind), Option<QualityLayer>>,
     outputs: HashMap<TrackKey, (Mid, DownlinkKey)>,
     connected: bool,
+    presentation_mids: HashSet<String>,
+    // Never bind an SDP stream ID to a different source. Also records rejected
+    // sections to avoid continually offering an unsupported codec.
+    dynamic: HashMap<Mid, Source>,
+    pending_offer: bool,
+    announced: HashMap<Mid, TrackKey>,
+    generation: u64,
+}
+impl Member {
+    fn describe(&self, sdp: String) -> String {
+        let screens = self
+            .dynamic
+            .iter()
+            .filter_map(|(mid, src)| (src.kind == MediaKind::ScreenShare).then_some(*mid))
+            .collect();
+        slides(sdp, &screens)
+    }
+    fn notify(&self, message: FluxServerMsg) -> MediaEffect {
+        MediaEffect::Signal {
+            peer_id: self.id.clone(),
+            message,
+        }
+    }
+    fn offer(
+        &mut self,
+        s: &mut Shard,
+        dst: PeerKey,
+        source: Source,
+        publisher_id: &str,
+    ) -> Option<MediaEffect> {
+        if self.pending_offer
+            || self.legs.len() >= crate::mids::MAX_MIDS
+            || self.dynamic.len() >= crate::mids::MAX_MIDS
+        {
+            return None;
+        }
+        let kind = if source.kind.is_video() {
+            RtcKind::Video
+        } else {
+            RtcKind::Audio
+        };
+        let (mid, sdp) = s
+            .with_peer(dst, |peer| {
+                peer.offer(kind, Direction::SendOnly, source.stream_id(publisher_id))
+            })
+            .ok()?;
+        self.pending_offer = true;
+        self.dynamic.insert(mid, source);
+        Some(self.notify(FluxServerMsg::SdpOffer {
+            sdp: self.describe(sdp),
+        }))
+    }
 }
 struct Track {
     key: TrackKey,
@@ -99,6 +170,11 @@ impl RoomMedia {
                 subscriptions: HashMap::new(),
                 outputs: HashMap::new(),
                 connected: false,
+                presentation_mids: HashSet::new(),
+                dynamic: HashMap::new(),
+                pending_offer: false,
+                announced: HashMap::new(),
+                generation: 0,
             },
         );
         Ok(())
@@ -194,6 +270,7 @@ impl RoomMedia {
                 leg.mid == old.mid
                     && leg.receiving
                     && leg.video == old.video
+                    && leg.presentation == old.presentation
                     && leg.codecs == old.codecs
             });
             if !kept {
@@ -506,6 +583,7 @@ impl RoomMedia {
                     else {
                         return false;
                     };
+                    leg.presentation = remote.presentation;
                     leg.receiving &= remote.sending;
                     leg.sending &= remote.receiving;
                     leg.codecs.retain(|c| remote.codecs.contains(c));
@@ -514,7 +592,9 @@ impl RoomMedia {
                 let mut effects = self.renegotiate(r, s, key, negotiated);
                 effects.push(MediaEffect::Signal {
                     peer_id: id,
-                    message: FluxServerMsg::SdpAnswer { sdp: answer },
+                    message: FluxServerMsg::SdpAnswer {
+                        sdp: self.members[&key].describe(answer),
+                    },
                 });
                 Ok(effects)
             }
@@ -525,6 +605,7 @@ impl RoomMedia {
                 }
                 s.with_peer(key, |peer| peer.accept(&sdp))
                     .map_err(transport_error)?;
+                self.members.get_mut(&key).unwrap().pending_offer = false;
                 Ok(self.renegotiate(r, s, key, negotiated))
             }
             FluxClientMsg::IceCandidate { candidate, .. } => {
@@ -535,6 +616,43 @@ impl RoomMedia {
                         .map_err(transport_error)?;
                 }
                 Ok(vec![])
+            }
+            FluxClientMsg::UpdateMediaState {
+                presentation_mids, ..
+            } => {
+                let member = self.members.get_mut(&key).unwrap();
+                member.presentation_mids = presentation_mids.into_iter().collect();
+                let changed: Vec<_> = member
+                    .legs
+                    .iter()
+                    .filter(|l| l.video && l.receiving)
+                    .filter(|l| {
+                        self.tracks.get(&(key, l.mid)).is_some_and(|t| {
+                            (t.kind == MediaKind::ScreenShare)
+                                != (l.presentation || member.presentation_mids.contains(&*l.mid))
+                        })
+                    })
+                    .map(|l| l.mid)
+                    .collect();
+                for mid in &changed {
+                    self.retire(r, s, key, *mid);
+                }
+                if !changed.is_empty() {
+                    self.reconcile(r, s)
+                }
+                Ok(vec![])
+            }
+            FluxClientMsg::CancelAgentTurn { reason } => {
+                let now = self.clock.now();
+                for ((owner, _), agent) in self.agents.iter_mut().chain(&mut self.public_agents) {
+                    if *owner == id {
+                        agent.cancel(now)
+                    }
+                }
+                Ok(vec![MediaEffect::Signal {
+                    peer_id: id,
+                    message: FluxServerMsg::AgentTurnCancelled { reason },
+                }])
             }
             FluxClientMsg::SetSubscription {
                 publisher_id,
@@ -564,36 +682,66 @@ impl RoomMedia {
     fn reconcile(&mut self, r: &mut Router, s: &mut Shard) {
         self.attach_room_agents(r);
         let mut effects = Vec::new();
+        let mut signals = Vec::new();
+        let mut public: Vec<_> = self
+            .tracks
+            .iter()
+            .filter(|(_, t)| !t.scope.is_private())
+            .map(|(&(publisher, mid), t)| {
+                (
+                    Source {
+                        publisher,
+                        mid,
+                        kind: t.kind,
+                    },
+                    self.members[&publisher].id.clone(),
+                    t,
+                )
+            })
+            .collect();
+        public.sort_by_key(|(src, _, _)| (src.publisher, src.mid));
         for (dst, p) in &mut self.members {
             if !p.connected {
                 continue;
             }
-            for ((publisher, _), t) in &self.tracks {
-                if t.scope.is_private() || dst == publisher || p.outputs.contains_key(&t.key) {
+            let mut missing = None;
+            for (source, publisher_id, t) in &public {
+                if *dst == source.publisher || p.outputs.contains_key(&t.key) {
                     continue;
                 }
                 let Some(layer) = p
                     .subscriptions
-                    .get(&(*publisher, t.kind))
+                    .get(&(source.publisher, t.kind))
                     .copied()
                     .unwrap_or(Some(QualityLayer::High))
                 else {
                     continue;
                 };
-                let Some(leg) = p.legs.iter().find(|l| {
-                    l.sending
-                        && l.video == t.kind.is_video()
-                        && l.codecs.contains(&t.codec)
-                        && !p.reserved.contains(&*l.mid)
-                        && !p.outputs.values().any(|(mid, _)| *mid == l.mid)
-                }) else {
-                    continue;
-                };
-                let mid = leg.mid;
-                let now = self.clock.now();
-                let result =
-                    s.with_peer(*dst, |peer| bind(peer, r, t, mid, layer, now, &mut effects));
-                if let Ok(link) = result {
+                let leg = p
+                    .legs
+                    .iter()
+                    .filter(|l| {
+                        l.sending
+                            && l.video == t.kind.is_video()
+                            && l.codecs.contains(&t.codec)
+                            && !p.reserved.contains(&*l.mid)
+                            && p.dynamic.get(&l.mid).is_none_or(|slot| slot == source)
+                            && !p.outputs.values().any(|(mid, _)| *mid == l.mid)
+                    })
+                    .min_by_key(|l| {
+                        (
+                            p.announced.get(&l.mid) != Some(&t.key),
+                            !p.dynamic.contains_key(&l.mid),
+                        )
+                    });
+                let bound = leg.and_then(|leg| {
+                    let mid = leg.mid;
+                    let now = self.clock.now();
+                    s.with_peer(*dst, |peer| bind(peer, r, t, mid, layer, now, &mut effects))
+                        .ok()
+                        .map(|link| (mid, link))
+                });
+                if let Some((mid, link)) = bound {
                     p.outputs.insert(t.key, (mid, link));
                     if t.kind.is_video() {
                         replay::catch_up(
@@ -609,8 +757,56 @@ impl RoomMedia {
                             &mut effects,
                         );
                     }
+                } else if !p.pending_offer
+                    && missing.is_none()
+                    && !p.dynamic.values().any(|slot| slot == source)
+                {
+                    // A compatible-looking SDP leg can still lack a negotiated
+                    // sender/SSRC. Try a dedicated section once for this source.
+                    missing = Some((*source, publisher_id));
                 }
             }
+            // A renegotiation refreshes transport keys for every output. Compare
+            // logical bindings only after all tracks have been reinstalled.
+            let mut old = std::mem::take(&mut p.announced);
+            old.retain(|mid, key| {
+                if p.outputs
+                    .get(key)
+                    .is_some_and(|(current, _)| current == mid)
+                {
+                    return true;
+                }
+                p.generation += 1;
+                signals.push(p.notify(FluxServerMsg::DownlinkUnmapped {
+                    mid: mid.to_string(),
+                    generation: p.generation,
+                }));
+                false
+            });
+            p.announced = old;
+            for (source, publisher_id, t) in &public {
+                let Some(&(mid, _)) = p.outputs.get(&t.key) else {
+                    continue;
+                };
+                if p.announced.insert(mid, t.key).is_none() {
+                    p.generation += 1;
+                    signals.push(p.notify(FluxServerMsg::DownlinkMapped {
+                        mid: mid.to_string(),
+                        publisher_id: publisher_id.clone(),
+                        kind: t.kind,
+                        stream_id: source.stream_id(publisher_id),
+                        generation: p.generation,
+                    }));
+                }
+            }
+            if let Some((source, publisher_id)) = missing {
+                if let Some(signal) = p.offer(s, *dst, source, publisher_id) {
+                    signals.push(signal)
+                }
+            }
+        }
+        if !signals.is_empty() {
+            self.feedback.lock().expect("feedback").extend(signals);
         }
         self.feedback(s, &effects);
     }
@@ -755,12 +951,15 @@ impl RoomMedia {
         let mid = input.mid;
         let Some(leg) = member
             .legs
-            .iter()
+            .iter_mut()
             .find(|l| l.mid == mid && l.receiving && l.codecs.contains(&input.codec))
         else {
             return;
         };
         let video = leg.video;
+        // The RTP extension may occur only on the first screen frame.
+        leg.presentation |= input.header.is_presentation;
+        let presentation = leg.presentation || member.presentation_mids.contains(&*mid);
         let layer = if video {
             match input.rid {
                 Some(rid) => {
@@ -776,10 +975,9 @@ impl RoomMedia {
         };
         let private = member.reserved.contains(&*mid);
         if !private
-            && self
-                .tracks
-                .get(&(key, mid))
-                .is_some_and(|t| t.codec != input.codec)
+            && self.tracks.get(&(key, mid)).is_some_and(|t| {
+                t.codec != input.codec || (presentation && t.kind == MediaKind::Camera)
+            })
         {
             // A sender may switch between two already negotiated payload types.
             self.retire(r, s, key, mid);
@@ -790,7 +988,7 @@ impl RoomMedia {
             }
             let kind = if !video {
                 MediaKind::Audio
-            } else if input.header.is_presentation {
+            } else if presentation {
                 MediaKind::ScreenShare
             } else {
                 MediaKind::Camera
