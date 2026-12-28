@@ -1,0 +1,77 @@
+{
+  "name": "@fluxrtc/client",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "description": "Browser WebRTC transport and FluxRTC v1 room client with private companion audio",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tyreseluo/fluxrtc.git",
+    "directory": "packages/client"
+  },
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "prepack": "npm run build",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:pack": "npm run build && node test/consumer.mjs",
+    "test:browser": "npm run build && node test/browser.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.63.0",
+    "prettier": "3.9.6",
+    "typescript": "5.9.3"
+  },
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./transport": {
+      "import": {
+        "types": "./dist/transport.d.ts",
+        "default": "./dist/transport.js"
+      },
+      "require": {
+        "types": "./dist/cjs/transport.d.ts",
+        "default": "./dist/cjs/transport.js"
+      }
+    },
+    "./worklet": {
+      "import": {
+        "types": "./dist/worklet.d.ts",
+        "default": "./dist/worklet.js"
+      },
+      "require": {
+        "types": "./dist/cjs/worklet.d.ts",
+        "default": "./dist/cjs/worklet.js"
+      }
+    },
+    "./admin": {
+      "import": {
+        "types": "./dist/admin.d.ts",
+        "default": "./dist/admin.js"
+      },
+      "require": {
+        "types": "./dist/cjs/admin.d.ts",
+        "default": "./dist/cjs/admin.js"
+      }
+    }
+  }
+}
