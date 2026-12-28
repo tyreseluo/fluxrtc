@@ -1,0 +1,12 @@
+[package]
+name = "hvox-allocation-check"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Keep the instrumented global allocator out of the production workspace.
+[workspace]
+
+[dependencies]
+hvox-core = { path = ".." }
+allocation-counter = "0.8"

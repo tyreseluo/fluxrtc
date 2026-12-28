@@ -698,155 +698,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
-name = "fluxrtc-agent"
-version = "0.1.0"
-dependencies = [
- "crossbeam-queue",
- "fluxrtc-proto",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "fluxrtc-bench"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "base64 0.22.1",
- "clap",
- "crossbeam-queue",
- "fluxrtc-agent",
- "fluxrtc-client",
- "fluxrtc-core",
- "fluxrtc-proto",
- "fluxrtc-server",
- "fluxrtc-sim",
- "fluxrtc-transport",
- "futures-util",
- "hmac 0.12.1",
- "rand 0.9.5",
- "reqwest",
- "rind-str0m",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "str0m",
- "tokio",
- "tokio-tungstenite",
-]
-
-[[package]]
-name = "fluxrtc-client"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "combine",
- "crossbeam-queue",
- "fluxrtc-proto",
- "futures-util",
- "nanoaudio-g722",
- "reqwest",
- "rind-rustls",
- "rind-str0m",
- "rustls",
- "serde",
- "serde_json",
- "str0m",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "webpki-roots 1.0.12",
-]
-
-[[package]]
-name = "fluxrtc-core"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "fluxrtc-proto",
-]
-
-[[package]]
-name = "fluxrtc-proto"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "hmac 0.12.1",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
-]
-
-[[package]]
-name = "fluxrtc-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "clap",
- "fluxrtc-agent",
- "fluxrtc-core",
- "fluxrtc-proto",
- "fluxrtc-transport",
- "futures-util",
- "hmac 0.12.1",
- "rand 0.9.5",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "subtle",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "tower-http",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "fluxrtc-sim"
-version = "0.1.0"
-dependencies = [
- "fluxrtc-agent",
- "fluxrtc-client",
- "fluxrtc-core",
- "fluxrtc-proto",
- "fluxrtc-server",
- "fluxrtc-transport",
- "rand 0.9.5",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "fluxrtc-transport"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "base64 0.22.1",
- "crossbeam-queue",
- "fluxrtc-core",
- "fluxrtc-proto",
- "hmac 0.12.1",
- "rand 0.9.5",
- "rind-str0m",
- "sha1 0.10.7",
- "socket2",
- "str0m",
- "tokio",
- "tracing",
- "turn-server-proto",
-]
-
-[[package]]
 name = "form_urlencoded"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1032,6 +883,155 @@ name = "httpdate"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
+
+[[package]]
+name = "hvox-agent"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-queue",
+ "hvox-proto",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hvox-bench"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "base64 0.22.1",
+ "clap",
+ "crossbeam-queue",
+ "hvox-agent",
+ "hvox-client",
+ "hvox-core",
+ "hvox-proto",
+ "hvox-server",
+ "hvox-sim",
+ "hvox-transport",
+ "futures-util",
+ "hmac 0.12.1",
+ "rand 0.9.5",
+ "reqwest",
+ "rind-str0m",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "str0m",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "hvox-client"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "combine",
+ "crossbeam-queue",
+ "hvox-proto",
+ "futures-util",
+ "nanoaudio-g722",
+ "reqwest",
+ "rind-rustls",
+ "rind-str0m",
+ "rustls",
+ "serde",
+ "serde_json",
+ "str0m",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "hvox-core"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "hvox-proto",
+]
+
+[[package]]
+name = "hvox-proto"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+]
+
+[[package]]
+name = "hvox-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "hvox-agent",
+ "hvox-core",
+ "hvox-proto",
+ "hvox-transport",
+ "futures-util",
+ "hmac 0.12.1",
+ "rand 0.9.5",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "hvox-sim"
+version = "0.1.0"
+dependencies = [
+ "hvox-agent",
+ "hvox-client",
+ "hvox-core",
+ "hvox-proto",
+ "hvox-server",
+ "hvox-transport",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "hvox-transport"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "base64 0.22.1",
+ "crossbeam-queue",
+ "hvox-core",
+ "hvox-proto",
+ "hmac 0.12.1",
+ "rand 0.9.5",
+ "rind-str0m",
+ "sha1 0.10.7",
+ "socket2",
+ "str0m",
+ "tokio",
+ "tracing",
+ "turn-server-proto",
+]
 
 [[package]]
 name = "hybrid-array"

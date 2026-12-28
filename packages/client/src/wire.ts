@@ -1,5 +1,5 @@
 export const PROTOCOL_VERSION = 1;
-export type MediaKind = "audio" | "camera" | "screen_share";
+export type MediaKind = "audio" | "camera" | "screen_share" | "screen_audio";
 export type QualityLayer = "audio_only" | "low" | "medium" | "high";
 export type CompanionBadge = {
   agent_id: string;
@@ -129,7 +129,7 @@ export type Signal =
       sdp_mline_index: number | null;
     };
 type Request = { request_id: number; dedicated_mid: string };
-export type FluxClientMsg =
+export type HvoxClientMsg =
   | Signal
   | { type: "auth"; protocol_version: 1; session_ticket: string }
   | {
@@ -163,7 +163,7 @@ export type DownlinkUnmapped = {
   mid: string;
   generation: number;
 };
-export type FluxServerMsg =
+export type HvoxServerMsg =
   | Description
   | {
       type: "welcome";

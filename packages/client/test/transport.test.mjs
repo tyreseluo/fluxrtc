@@ -242,3 +242,110 @@ test("ICE restart intent survives rollback", async () => {
   await transport.handleSignal({ type: "sdp_offer", sdp: pc.sdp() });
   assert.equal(pc.log.filter((x) => x === "restart").length, 2);
 });
+test("display audio requested explicitly, no microphone DSP, paired teardown on native stop", async (t) => {
+  const { transport, sent, pc } = harness();
+  t.after(() => transport.close());
+  const video = new Track("video"),
+    tab = new Track(),
+    mic = new Track();
+  let request, applied;
+  tab.applyConstraints = async (c) => {
+    applied = c;
+  };
+  const old = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getDisplayMedia: async (opts) => {
+          request = opts;
+          return new MediaStream([video, tab]);
+        },
+      },
+    },
+  });
+  t.after(() =>
+    old
+      ? Object.defineProperty(globalThis, "navigator", old)
+      : delete globalThis.navigator,
+  );
+  await transport.setTrack("audio", mic);
+  await transport.handleSignal({ type: "sdp_answer", sdp: pc.sdp() });
+  await transport.startScreenShare({ audio: true });
+  assert.deepEqual(request.audio, {
+    echoCancellation: false,
+    autoGainControl: false,
+    noiseSuppression: false,
+  });
+  assert.deepEqual(applied, request.audio);
+  assert.equal(transport.track("screen_audio"), tab);
+  assert.equal(sent.filter((m) => m.type === "sdp_offer").length, 2);
+  assert.equal(pc.ts.length, 3);
+  video.dispatchEvent(new Event("ended"));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tab.readyState, "ended");
+  assert.equal(transport.track("screen_audio"), null);
+  assert.equal(transport.track("audio"), mic);
+  assert.equal(mic.readyState, "live");
+});
+test("a late audio and video capture is discarded after cancel", async (t) => {
+  const { transport } = harness();
+  t.after(() => transport.close());
+  const old = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  let complete;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getDisplayMedia: () => new Promise((r) => (complete = r)),
+      },
+    },
+  });
+  t.after(() =>
+    old
+      ? Object.defineProperty(globalThis, "navigator", old)
+      : delete globalThis.navigator,
+  );
+  const job = transport.startScreenShare({ audio: true });
+  await transport.stopScreenShare();
+  const tracks = [new Track("video"), new Track()];
+  complete(new MediaStream(tracks));
+  await job;
+  assert.ok(tracks.every((track) => track.readyState === "ended"));
+});
+test("a protected microphone cannot become display audio", async (t) => {
+  const { transport, gate } = harness();
+  t.after(() => transport.close());
+  const mic = new Track();
+  transport.protectVoiceTrack(mic);
+  await transport.attachGatedAudio(gate.publicTrack);
+  for (const track of [mic, gate.publicTrack]) {
+    await assert.rejects(transport.setScreenShare(new Track("video"), track));
+    assert.equal(track.readyState, "live");
+  }
+});
+test("voice and display audio use independent sinks and unmap independently", () => {
+  const active = new Set();
+  const { pc, transport } = harness({
+    onTrack: (m) => active.add(m.kind),
+    onRemove: (m) => active.delete(m.kind),
+  });
+  for (const kind of ["audio", "screen_audio"]) {
+    pc.ontrack({ transceiver: { mid: kind }, track: new Track() });
+    transport.updateMapping({
+      type: "downlink_mapped",
+      mid: kind,
+      generation: 1,
+      publisher_id: "alice",
+      kind,
+    });
+  }
+  assert.deepEqual([...active], ["audio", "screen_audio"]);
+  transport.updateMapping({
+    type: "downlink_unmapped",
+    mid: "screen_audio",
+    generation: 2,
+  });
+  assert.deepEqual([...active], ["audio"]);
+  transport.close();
+});

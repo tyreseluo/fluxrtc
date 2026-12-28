@@ -3,12 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_INCREMENTAL=0
-b=crates/fluxrtc-bench
+b=crates/hvox-bench
 ref=benchmarks/competitors/webrtc-rs-sfu
-cache=/tmp/fluxrtc-bench-cache
+cache=/tmp/hvox-bench-cache
 out="results/$(date -u +%Y%m%d-%H%M%S)-$$"
 suite=A,B,C,D
-stacks=fluxrtc,naive,webrtc-rs,livekit
+stacks=hvox,naive,webrtc-rs,livekit
 mode=run
 publication=0
 args=()
@@ -21,17 +21,17 @@ while (($#)); do
     --seconds|--workers|--fanout|--seed|--repeat) args+=("$1" "$2"); shift ;;
     --require-clean) publication=1 ;;
     --smoke) args+=("$1");;
-    --help|-h) echo 'bench.sh [--require-clean] [--smoke|--profile-alloc|--render|--verify] [--out DIR] [--suite A,B,C,D] [--workers 1,6,18] [--fanout 1,8,32,128] [--stacks fluxrtc,naive,webrtc-rs,livekit] [--seed 42] [--repeat 5] [--seconds 60]'; exit ;;
+    --help|-h) echo 'bench.sh [--require-clean] [--smoke|--profile-alloc|--render|--verify] [--out DIR] [--suite A,B,C,D] [--workers 1,6,18] [--fanout 1,8,32,128] [--stacks hvox,naive,webrtc-rs,livekit] [--seed 42] [--repeat 5] [--seconds 60]'; exit ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
 done
-export FLUXRTC_REQUIRE_CLEAN=$publication
+export HVOX_REQUIRE_CLEAN=$publication
 if [[ $mode == render || $mode == verify ]]; then
   exec python3 "$b/tables.py" "$mode" "$out"
 fi
-export FLUXRTC_START_COMMIT
-FLUXRTC_START_COMMIT=$(git rev-parse HEAD)
+export HVOX_START_COMMIT
+HVOX_START_COMMIT=$(git rev-parse HEAD)
 if ((publication)); then
   [[ -z $(git status --porcelain) ]] || { echo "Publication requires a clean Git checkout" >&2; exit 1; }
   python3 "$b/tables.py" preflight "$out" "${args[@]}" --require-clean
@@ -48,15 +48,15 @@ record_failure() {
 }
 stage=build
 trap record_failure ERR
-cargo +1.98.0 build -p fluxrtc-bench --release --locked --bins
+cargo +1.98.0 build -p hvox-bench --release --locked --bins
 args+=(--suite "$suite" --stacks "$stacks" --out "$out")
 if [[ $mode == run ]]; then
-  if [[ $stacks == *fluxrtc* && $suite == *C* ]]; then cargo +1.98.0 build --locked --release -p fluxrtc-server --bin fluxrtcd; fi
+  if [[ $stacks == *hvox* && $suite == *C* ]]; then cargo +1.98.0 build --locked --release -p hvox-server --bin hvoxd; fi
   if [[ $stacks == *webrtc-rs* && $suite =~ [BC] ]]; then
     cargo +1.98.0 build --release --locked --manifest-path "$ref/Cargo.toml"
   fi
   if [[ $stacks == *livekit* && $suite =~ [ABC] ]]; then
-    [[ $(uname -sm) == "Darwin arm64" ]] || { echo 'LiveKit bottle requires native macOS arm64. Pass --stacks fluxrtc,naive,webrtc-rs to omit.' >&2; exit 1; }
+    [[ $(uname -sm) == "Darwin arm64" ]] || { echo 'LiveKit bottle requires native macOS arm64. Pass --stacks hvox,naive,webrtc-rs to omit.' >&2; exit 1; }
     lk=$cache/livekit-1.14.1
     sha=38a7ee14bf3c71628e4f214be87f72a41f96d3a7aec01e7857cab388c24c4399
     mkdir -p "$lk"
@@ -74,7 +74,7 @@ if [[ $mode == run ]]; then
        livekit==1.0.20 numpy==2.0.2 protobuf==6.33.6 aiofiles==25.1.0 types-protobuf==6.32.1.20251210
   fi
   stage=measurement
-  target/release/fluxrtc-bench "${args[@]}"
+  target/release/hvox-bench "${args[@]}"
 else
   args=(--profile-alloc)
 fi

@@ -35,7 +35,7 @@ export async function createCaptureGate(
   }
   await ready;
   const input = context.createMediaStreamSource(new MediaStream([mic]));
-  const node = new AudioWorkletNode(context, "fluxrtc-gate-v1", {
+  const node = new AudioWorkletNode(context, "hvox-gate-v1", {
     numberOfInputs: 1,
     numberOfOutputs: 2,
     outputChannelCount: [1, 1],

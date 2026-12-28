@@ -5,8 +5,8 @@ import type {
   JoinRoomResponse,
   ActionProposal,
   CompanionBadge,
-  FluxClientMsg,
-  FluxServerMsg,
+  HvoxClientMsg,
+  HvoxServerMsg,
   MediaKind,
   QualityLayer,
   ParticipantSummary,
@@ -16,6 +16,7 @@ import {
   BrowserRtcTransport,
   PrivateNegotiationError,
   type TransportOptions,
+  type ScreenShareOptions,
 } from "./transport.js";
 import { createCaptureGate } from "./audio.js";
 import { WhisperSessionController } from "./whisper.js";
@@ -44,13 +45,13 @@ export interface RoomOptions extends Pick<
   TransportOptions,
   "onTrack" | "onRemove" | "onTier" | "onError" | "createPeer"
 > {
-  onEvent?: (msg: FluxServerMsg) => void;
+  onEvent?: (msg: HvoxServerMsg) => void;
   onDisconnect?: () => void;
   /** Take ownership of a fresh, fully muted room if a private negotiation is interrupted. */
-  onReconnected?: (room: FluxRoom) => void;
+  onReconnected?: (room: HvoxRoom) => void;
   createSocket?: (url: string) => WebSocket;
 }
-export class FluxClient {
+export class HvoxClient {
   readonly base: string;
   constructor(
     entryBase: string,
@@ -87,7 +88,7 @@ export class FluxClient {
       !Number.isSafeInteger(value.room_epoch)
     )
       throw new Error("Invalid join response");
-    return FluxRoom.connect(
+    return HvoxRoom.connect(
       this,
       base,
       value,
@@ -100,7 +101,7 @@ export class FluxClient {
     );
   }
 }
-export class FluxRoom {
+export class HvoxRoom {
   readonly transport: BrowserRtcTransport;
   readonly participants = new Map<string, ParticipantSummary>();
   private readonly pending = new Map<string, ActionProposal>();
@@ -115,10 +116,10 @@ export class FluxRoom {
   private mic?: MediaStreamTrack;
   private acquiring = false;
   private hostMuted = false;
-  private recovery?: Promise<FluxRoom>;
+  private recovery?: Promise<HvoxRoom>;
   private priorState = "";
   private constructor(
-    private client: FluxClient,
+    private client: HvoxClient,
     base: string,
     private session: JoinRoomResponse,
     private resume: JoinRoomRequest,
@@ -165,13 +166,13 @@ export class FluxRoom {
     }
   }
   static async connect(
-    client: FluxClient,
+    client: HvoxClient,
     base: string,
     session: JoinRoomResponse,
     resume: JoinRoomRequest,
     options: RoomOptions,
   ) {
-    const room = new FluxRoom(client, base, session, resume, options);
+    const room = new HvoxRoom(client, base, session, resume, options);
     await room.start();
     return room;
   }
@@ -193,7 +194,7 @@ export class FluxRoom {
       this.offset
     );
   }
-  private send(message: FluxClientMsg) {
+  private send(message: HvoxClientMsg) {
     if (!this.stopped && this.ws.readyState === 1)
       this.ws.send(JSON.stringify(message));
   }
@@ -242,7 +243,7 @@ export class FluxRoom {
     this.pingAt = this.nowUs() - this.offset;
     this.send({ type: "ping", client_ts_us: this.pingAt });
   }
-  private receive(m: FluxServerMsg) {
+  private receive(m: HvoxServerMsg) {
     if (!this.joined && m.type !== "welcome")
       throw new Error(m.type === "error" ? m.code : "Welcome expected");
     this.controller?.handle(m, this.transport.generation);
@@ -328,12 +329,13 @@ export class FluxRoom {
     if (!this.joined || this.stopped) return;
     const live = (k: MediaKind) => !!this.transport.track(k)?.enabled;
     const screen = live("screen_share");
-    const state = [
-      live("audio"),
-      live("camera"),
-      screen,
-      this.transport.screenMid,
-    ].join(":");
+    const mids = screen
+      ? [
+          this.transport.screenMid,
+          live("screen_audio") ? this.transport.screenAudioMid : null,
+        ].filter((v): v is string => v !== null)
+      : [];
+    const state = [live("audio"), live("camera"), screen, ...mids].join(":");
     if (this.priorState === state) return;
     this.priorState = state;
     this.send({
@@ -341,8 +343,7 @@ export class FluxRoom {
       audio_muted: !live("audio"),
       video_muted: !live("camera"),
       screen_sharing: screen,
-      presentation_mids:
-        screen && this.transport.screenMid ? [this.transport.screenMid] : [],
+      presentation_mids: mids,
     });
   }
   /** Takes ownership of the microphone. Only the gated output may be published. */
@@ -358,6 +359,7 @@ export class FluxRoom {
       this.transport.track("audio")
     )
       throw new Error("Microphone already attached or unavailable");
+    this.transport.protectVoiceTrack(mic);
     this.acquiring = true;
     try {
       const gate = await createCaptureGate(context, mic, workletUrl);
@@ -365,6 +367,7 @@ export class FluxRoom {
         gate.close();
         throw new Error("Room closed");
       }
+      this.transport.protectVoiceTrack(gate.privateTrack);
       const c = new WhisperSessionController(
         this.transport,
         gate,
@@ -387,6 +390,30 @@ export class FluxRoom {
     } finally {
       this.acquiring = false;
     }
+  }
+  startScreenShare(options: ScreenShareOptions = {}) {
+    return this.transport.startScreenShare(options);
+  }
+  stopScreenShare() {
+    return this.transport.stopScreenShare();
+  }
+  setScreenShare(enabled: boolean, options?: ScreenShareOptions): Promise<void>;
+  setScreenShare(
+    source: MediaStream | MediaStreamTrack | null,
+    audio?: MediaStreamTrack | null,
+  ): Promise<void>;
+  setScreenShare(
+    source: boolean | MediaStream | MediaStreamTrack | null,
+    options?: ScreenShareOptions | MediaStreamTrack | null,
+  ) {
+    if (typeof source === "boolean")
+      return source
+        ? this.startScreenShare((options ?? {}) as ScreenShareOptions)
+        : this.stopScreenShare();
+    return this.transport.setScreenShare(
+      source,
+      options as MediaStreamTrack | null | undefined,
+    );
   }
   setHostMuted(muted: boolean) {
     this.hostMuted = muted;

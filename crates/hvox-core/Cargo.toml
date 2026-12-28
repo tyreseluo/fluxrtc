@@ -1,0 +1,11 @@
+[package]
+name = "hvox-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-allocation Sans-I/O SFU packet router, generational slab, edge GOP cache, and capability-enforced Whisper routing for HVox"
+
+[dependencies]
+arc-swap.workspace = true
+hvox-proto.workspace = true

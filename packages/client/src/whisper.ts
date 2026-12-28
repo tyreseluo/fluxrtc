@@ -1,8 +1,8 @@
 import type { CaptureGate } from "./audio.js";
 import type { BrowserRtcTransport } from "./transport.js";
 import type {
-  FluxClientMsg,
-  FluxServerMsg,
+  HvoxClientMsg,
+  HvoxServerMsg,
   SignedWhisperGrant,
 } from "./wire.js";
 
@@ -28,7 +28,7 @@ export class WhisperSessionController {
   constructor(
     private transport: BrowserRtcTransport,
     private gate: CaptureGate,
-    private send: (m: FluxClientMsg) => void,
+    private send: (m: HvoxClientMsg) => void,
     private nowUs: () => number = () => Date.now() * 1000,
     private changed?: () => void,
   ) {
@@ -163,7 +163,7 @@ export class WhisperSessionController {
       t.targets.includes(agent)
     );
   }
-  handle(msg: FluxServerMsg, pcGeneration: number) {
+  handle(msg: HvoxServerMsg, pcGeneration: number) {
     if (this.generation !== pcGeneration || this.disposed) return;
     const t = this.turn;
     if (msg.type === "whisper_scope_revoked") {

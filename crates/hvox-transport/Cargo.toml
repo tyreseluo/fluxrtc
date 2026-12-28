@@ -1,0 +1,28 @@
+[package]
+name = "hvox-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Room-sharded str0m WebRTC transport, 128B-padded SPSC queues, tiered PacketArena, RFC 2198 RED, TWCC BWE, and single-port UDP/ICE-TCP/TURN mux"
+
+[features]
+default = ["hw-crypto"]
+hw-crypto = ["str0m/aws-lc-rs"]
+pure-rust = ["dep:rind-str0m"]
+
+[dependencies]
+arc-swap.workspace = true
+base64.workspace = true
+crossbeam-queue.workspace = true
+hvox-core = { workspace = true, optional = true }
+hvox-proto.workspace = true
+hmac.workspace = true
+rand.workspace = true
+rind-str0m = { workspace = true, optional = true }
+sha1.workspace = true
+socket2.workspace = true
+str0m.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+turn-server-proto.workspace = true

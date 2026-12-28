@@ -24,6 +24,9 @@ globalThis.MediaStream = class {
   getTracks() {
     return this.tracks;
   }
+  getVideoTracks() {
+    return this.tracks.filter((t) => t.kind === "video");
+  }
   getAudioTracks() {
     return this.tracks.filter((t) => t.kind === "audio");
   }

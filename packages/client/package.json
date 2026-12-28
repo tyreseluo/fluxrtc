@@ -1,11 +1,11 @@
 {
-  "name": "@fluxrtc/client",
+  "name": "@hvox/client",
   "version": "0.1.0",
   "license": "Apache-2.0",
-  "description": "Browser WebRTC transport and FluxRTC v1 room client with private companion audio",
+  "description": "Browser WebRTC transport and HVox v1 room client with private companion audio",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/tyreseluo/fluxrtc.git",
+    "url": "https://github.com/tyreseluo/hvox.git",
     "directory": "packages/client"
   },
   "type": "module",

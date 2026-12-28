@@ -7,12 +7,15 @@ import type {
 import {
   ScreenController,
   captureScreen,
+  displayAudioConstraints,
+  type ScreenShareOptions,
   type ScreenMode,
   type ScreenTier,
 } from "./screen.js";
 export * from "./screen.js";
 export { resolveFastestRegion, discoverRegions, HttpError } from "./network.js";
 export type { Signal, MediaKind, DownlinkMapped, DownlinkUnmapped };
+const isAudio = (k: MediaKind) => k === "audio" || k === "screen_audio";
 export const enumerateDevices = () => navigator.mediaDevices.enumerateDevices();
 export async function unlockPlayback(
   ctx: AudioContext | undefined,
@@ -158,6 +161,12 @@ export class BrowserRtcTransport {
   readonly pc: RTCPeerConnection;
   readonly generation = ++nextGeneration;
   private protectedAudio?: MediaStreamTrack;
+  private readonly voiceTracks = new WeakSet<MediaStreamTrack>();
+  protectVoiceTrack(track: MediaStreamTrack) {
+    if (track === this.track("screen_audio"))
+      throw new Error("Display audio cannot be used as microphone");
+    this.voiceTracks.add(track);
+  }
   private queue = Promise.resolve();
   private closed = false;
   private dirty = false;
@@ -172,7 +181,7 @@ export class BrowserRtcTransport {
   private mapping = new Map<string, Mapping>();
   private playing = new Map<string, RemoteMedia>();
   private reservation?: Reservation;
-  private capture = { audio: 0, camera: 0, screen_share: 0 };
+  private capture = { audio: 0, camera: 0, screen_share: 0, screen_audio: 0 };
   private screen?: ScreenController;
   private mode: ScreenMode = "auto";
   constructor(private options: TransportOptions) {
@@ -435,6 +444,9 @@ export class BrowserRtcTransport {
     if (this.reservation && !this.reservation.ready)
       this.fail(new Error("Cancelled provisional MID; reconnect required"));
   }
+  get screenAudioMid() {
+    return this.local.get("screen_audio")?.mid ?? null;
+  }
   get screenMid() {
     return this.local.get("screen_share")?.mid ?? null;
   }
@@ -445,65 +457,184 @@ export class BrowserRtcTransport {
   attachGatedAudio(track: MediaStreamTrack) {
     if (this.track("audio") || this.protectedAudio)
       throw new Error("Audio already attached");
+    this.protectVoiceTrack(track);
     this.protectedAudio = track;
     return this.setTrack("audio", track);
   }
-  setTrack(kind: MediaKind, track: MediaStreamTrack | null) {
+  setTrack(kind: MediaKind, track: MediaStreamTrack | null): Promise<void> {
+    if (kind === "screen_share") return this.setScreenShare(track);
     ++this.capture[kind];
     return this.run(async () => {
-      if (
-        kind === "audio" &&
-        this.protectedAudio &&
-        track !== this.protectedAudio
-      )
-        throw new Error("Cannot bypass microphone gate");
-      const media = kind === "audio" ? "audio" : "video";
-      if (track && track.kind !== media)
-        throw new Error("Unexpected track type");
-      let t = this.local.get(kind);
-      if (t?.sender.track === track || (!t && !track)) return;
-      const old = t?.sender.track;
-      if (t) await t.sender.replaceTrack(track);
-      else if (track) {
-        t = this.pc.addTransceiver(track, {
-          direction: "sendonly",
-          streams: [new MediaStream([track])],
-        });
-        this.local.set(kind, t);
-        preferCodecs(t, media);
-        this.dirty = true;
-      }
-      old?.stop();
-      if (track)
-        track.addEventListener(
-          "ended",
-          () => {
-            if (this.track(kind) === track)
-              void this.setTrack(kind, null).catch(this.options.onError);
-          },
-          { once: true },
-        );
-      if (kind === "screen_share") {
-        this.screen?.stop();
-        if (track && t) {
-          this.screen = new ScreenController(t.sender, this.options.onTier);
-          this.screen.setMode(this.mode);
-          this.screen.start((e) => this.options.onError?.(e));
-        }
-      }
+      if (kind === "screen_audio" && track && !this.track("screen_share"))
+        throw new Error("Display audio requires a screen share");
+      await this.replaceSlot(kind, track);
       this.options.onLocalChange?.();
       await this.offer();
     });
+  }
+  private async replaceSlot(kind: MediaKind, track: MediaStreamTrack | null) {
+    if (
+      kind === "audio" &&
+      this.protectedAudio &&
+      track !== this.protectedAudio
+    )
+      throw new Error("Cannot bypass microphone gate");
+    if (kind === "audio" && track) this.protectVoiceTrack(track);
+    const media = isAudio(kind) ? "audio" : "video";
+    if (track && track.kind !== media) throw new Error("Unexpected track type");
+    let t = this.local.get(kind);
+    if (t?.sender.track === track || (!t && !track)) return;
+    const old = t?.sender.track;
+    if (kind === "screen_audio" && track) {
+      if (
+        this.voiceTracks.has(track) ||
+        track === this.reservation?.t.sender.track
+      )
+        throw new Error("Display audio must be a separate track");
+      // A user agent may expose a captured track with its own processing defaults.
+      try {
+        await track.applyConstraints?.({ ...displayAudioConstraints });
+      } catch (err) {
+        // WebAudio-backed tracks have no configurable audio processing.
+        // Only accept that case when no processing is reported as enabled.
+        const cfg = track.getSettings();
+        if (
+          !(
+            err instanceof DOMException && err.name === "OverconstrainedError"
+          ) ||
+          cfg.echoCancellation ||
+          cfg.noiseSuppression ||
+          cfg.autoGainControl
+        )
+          throw err;
+      }
+    }
+    if (track && this.closed) {
+      track.stop();
+      throw new Error("Transport closed");
+    }
+    if (t) await t.sender.replaceTrack(track);
+    else if (track) {
+      t = this.pc.addTransceiver(track, {
+        direction: "sendonly",
+        streams: [new MediaStream([track])],
+      });
+      this.local.set(kind, t);
+      preferCodecs(t, media);
+      this.dirty = true;
+    }
+    old?.stop();
+    if (track)
+      track.addEventListener(
+        "ended",
+        () => {
+          if (this.track(kind) === track)
+            void this.setTrack(kind, null).catch(this.options.onError);
+        },
+        { once: true },
+      );
+    if (kind === "screen_share") {
+      this.screen?.stop();
+      if (track && t) {
+        this.screen = new ScreenController(t.sender, this.options.onTier);
+        this.screen.setMode(this.mode);
+        this.screen.start((e) => this.options.onError?.(e));
+      }
+    }
   }
   setScreenMode(mode: ScreenMode) {
     this.mode = mode;
     this.screen?.setMode(mode);
   }
-  async startScreenShare() {
-    return this.acquire("screen_share", captureScreen());
+  async startScreenShare(options: ScreenShareOptions = {}) {
+    const ticket = ++this.capture.screen_share;
+    const stream = await captureScreen(options);
+    const tracks = stream.getTracks();
+    const video = tracks.find((t) => t.kind === "video");
+    const audio = options.audio
+      ? tracks.find((t) => t.kind === "audio")
+      : undefined;
+    if (this.closed || this.capture.screen_share !== ticket || !video) {
+      tracks.forEach((t) => t.stop());
+      if (!video) throw new Error("Display capture has no video");
+      return;
+    }
+    tracks.forEach((t) => {
+      if (t !== video && t !== audio) t.stop();
+    });
+    await this.setScreenShare(video, audio);
+  }
+  /** Publish both display tracks in one negotiation. Takes ownership of the supplied tracks. */
+  setScreenShare(
+    source: MediaStream | MediaStreamTrack | null,
+    audio?: MediaStreamTrack | null,
+  ): Promise<void> {
+    const stream = source && "getTracks" in source ? source : null;
+    const video =
+      source && "kind" in source
+        ? source
+        : (stream?.getVideoTracks()[0] ?? null);
+    const sound =
+      audio === undefined ? (stream?.getAudioTracks()[0] ?? null) : audio;
+    if (
+      (source && !video) ||
+      (sound && !video) ||
+      (video && video.kind !== "video") ||
+      (sound && sound.kind !== "audio") ||
+      (sound &&
+        (this.voiceTracks.has(sound) ||
+          sound === this.reservation?.t.sender.track))
+    )
+      return Promise.reject(new Error("Invalid display tracks"));
+    const ticket = ++this.capture.screen_share;
+    // Cut capture immediately even when a negotiation is still draining.
+    if (!video) {
+      this.track("screen_audio")?.stop();
+      this.track("screen_share")?.stop();
+    }
+    const discard = () => {
+      video?.stop();
+      if (sound && !this.voiceTracks.has(sound)) sound.stop();
+    };
+    return this.run(async () => {
+      if (ticket !== this.capture.screen_share) {
+        discard();
+        return;
+      }
+      try {
+        await this.replaceSlot("screen_audio", sound);
+        await this.replaceSlot("screen_share", video);
+        if (
+          ticket !== this.capture.screen_share ||
+          video?.readyState === "ended"
+        ) {
+          discard();
+          await this.replaceSlot("screen_audio", null);
+          await this.replaceSlot("screen_share", null);
+        }
+        this.options.onLocalChange?.();
+        await this.offer();
+      } catch (e) {
+        discard();
+        // A partially replaced pair cannot outlive the share it belongs to.
+        this.track("screen_audio")?.stop();
+        this.track("screen_share")?.stop();
+        try {
+          await this.replaceSlot("screen_audio", null);
+          await this.replaceSlot("screen_share", null);
+          this.options.onLocalChange?.();
+        } catch (err) {
+          this.fail(err);
+        }
+        throw e;
+      }
+    }).catch((e) => {
+      discard();
+      throw e;
+    });
   }
   stopScreenShare() {
-    return this.setTrack("screen_share", null);
+    return this.setScreenShare(null);
   }
   async selectDevice(kind: "camera" | "audio", id?: string) {
     return this.acquire(
@@ -555,7 +686,7 @@ export class BrowserRtcTransport {
         ? { publisherId: m.publisher_id, kind: m.kind }
         : undefined
       : this.options.identify?.(e);
-    if (!id || (id.kind === "audio") !== (e.track.kind === "audio")) return;
+    if (!id || isAudio(id.kind) !== (e.track.kind === "audio")) return;
     const stream = new MediaStream([e.track]);
     const video =
       e.track.kind === "video" ? document.createElement("video") : undefined;

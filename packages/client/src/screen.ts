@@ -5,14 +5,24 @@ export const screenTiers = {
 } as const;
 export type ScreenTier = keyof typeof screenTiers;
 export type ScreenMode = ScreenTier | "auto";
-export function captureScreen() {
+export interface ScreenShareOptions {
+  /** Request display / tab audio. Browser and user decide whether a track is available. */
+  audio?: boolean;
+}
+export const displayAudioConstraints = {
+  echoCancellation: false,
+  noiseSuppression: false,
+  autoGainControl: false,
+} as const;
+export function captureScreen({ audio = false }: ScreenShareOptions = {}) {
   return navigator.mediaDevices.getDisplayMedia({
     video: {
       width: { ideal: 2560, max: 2560 },
       height: { ideal: 1440, max: 1440 },
       frameRate: { ideal: 60, max: 60 },
     },
-    audio: false,
+    audio: audio ? { ...displayAudioConstraints } : false,
+    ...(audio ? { systemAudio: "include" as const } : {}),
   });
 }
 export class ScreenController {

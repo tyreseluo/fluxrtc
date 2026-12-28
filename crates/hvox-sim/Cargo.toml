@@ -1,0 +1,21 @@
+[package]
+name = "hvox-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Deterministic Sans-I/O Gilbert-Elliott burst-loss chaos network simulator and Whisper zero-leak property verifier for HVox"
+
+[dependencies]
+hvox-proto.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+hvox-agent.workspace = true
+hvox-client.workspace = true
+hvox-core.workspace = true
+hvox-server.workspace = true
+hvox-transport.workspace = true
+tokio.workspace = true

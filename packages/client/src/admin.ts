@@ -2,7 +2,7 @@ import type { ActionProposal } from "./wire.js";
 import { rest, roomPath, checkedBase } from "./network.js";
 export type CompanionRegistration = { peer_id: string; agent_ids: string[] };
 /** Use in a trusted host process only. Never follows redirects or discovers alternate hosts. */
-export class FluxAdminClient {
+export class HvoxAdminClient {
   #pass: string;
   constructor(
     private readonly base: string,
@@ -32,3 +32,5 @@ export class FluxAdminClient {
     );
   }
 }
+
+export { HvoxAdminClient as FluxAdminClient };

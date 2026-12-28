@@ -42,7 +42,7 @@ function install() {
       return true;
     }
   }
-  registerProcessor("fluxrtc-gate-v1", Gate);
+  registerProcessor("hvox-gate-v1", Gate);
 }
 if (typeof registerProcessor === "function") install();
 export function createWorkletURL(): string {

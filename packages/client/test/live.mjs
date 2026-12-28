@@ -2,7 +2,10 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 // Only target our own ephemeral process. No accounts, production services or mic.
-export async function live(page, bin) {
+export async function live(
+  page,
+  bin = process.env.HVOXD || process.env.FLUXRTCD,
+) {
   const child = spawn(
     bin,
     [
@@ -27,15 +30,16 @@ export async function live(page, bin) {
     page.on("console", (msg) => console.log(msg.text()));
     console.log(
       await page.evaluate(async (base) => {
-        const { FluxClient, speakingLevel } = await import("/index.js");
-        const { FluxAdminClient } = await import("/admin.js");
-        const api = new FluxClient(base);
+        const { HvoxClient, speakingLevel } = await import("/index.js");
+        const { HvoxAdminClient } = await import("/admin.js");
+        const api = new HvoxClient(base);
         const { room_id } = await api.createRoom({ host_passcode: "test" });
         const ctx = new AudioContext();
         await ctx.resume();
         const videos = new Map();
-        let remote, error;
-        const audio = new Audio();
+        let remote, system, error;
+        const audio = new Audio(),
+          tabAudio = new Audio();
         const onError = (e) => {
           error = e;
           console.log(String(e));
@@ -59,9 +63,23 @@ export async function live(page, bin) {
           {
             onError,
             onEvent,
+            onRemove: (m) => {
+              if (m.kind === "screen_audio") {
+                tabAudio.pause();
+                tabAudio.srcObject = null;
+                system?.close();
+                system = undefined;
+              }
+            },
             onTrack: (m) => {
               if (m.publisherId !== a.peerId)
                 throw Error("Misattributed downlink");
+              if (m.kind === "screen_audio") {
+                tabAudio.srcObject = m.stream;
+                tabAudio.play().catch(onError);
+                system = speakingLevel(ctx, m.stream);
+                return;
+              }
               if (m.kind !== "audio") {
                 videos.set(m.kind, m.video);
                 return;
@@ -91,7 +109,7 @@ export async function live(page, bin) {
         await wait(() =>
           [a, b].every((r) => r.transport.pc.connectionState === "connected"),
         );
-        await new FluxAdminClient(base, "test").registerTrustedCompanions(
+        await new HvoxAdminClient(base, "test").registerTrustedCompanions(
           room_id,
           { peer_id: a.peerId, agent_ids: ["assistant"] },
         );
@@ -115,6 +133,11 @@ export async function live(page, bin) {
         }
         c.release();
         await wait(() => remote.read() > 0.05);
+        const tab = ctx.createMediaStreamDestination(),
+          tone = ctx.createOscillator();
+        tone.frequency.value = 880;
+        tone.connect(tab);
+        tone.start();
         const timers = [];
         for (const [kind, width] of [
           ["camera", 160],
@@ -130,18 +153,29 @@ export async function live(page, bin) {
           };
           timers.push(setInterval(draw, 66));
           draw();
-          await a.transport.setTrack(
-            kind,
-            canvas.captureStream(15).getVideoTracks()[0],
-          );
+          const track = canvas.captureStream(15).getVideoTracks()[0];
+          if (kind === "screen_share")
+            await a.setScreenShare(
+              new MediaStream([track, tab.stream.getAudioTracks()[0]]),
+            );
+          else await a.transport.setTrack(kind, track);
           await wait(() => videos.get(kind)?.videoWidth === width);
         }
+        await wait(() => system?.read() > 0.05 && remote.read() > 0.05);
+        // Muting mic must leave the tab's independently mapped track audible.
+        c.setPublicMic(false);
+        await wait(() => remote.read() < 0.01 && system?.read() > 0.05);
+        c.setPublicMic(true);
+        await wait(() => remote.read() > 0.05 && system?.read() > 0.05);
+        await a.stopScreenShare();
+        await wait(() => !system && remote.read() > 0.05);
         timers.forEach(clearInterval);
+        tone.stop();
         a.close();
         b.close();
         osc.stop();
         await ctx.close();
-        return "Live FluxRTC: public audio → authorized Whisper with silent bystander → public audio + camera + screen";
+        return "Live HVox: public audio → authorized Whisper with silent bystander → public audio + camera + screen + tab audio → independent mic mute and screen teardown";
       }, "http://" + address),
     );
   } finally {

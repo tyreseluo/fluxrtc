@@ -31,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build();
     // Lifecycle mode creates the same single static-track room through HTTP.
     let mut request = None;
-    if let Ok(addr) = std::env::var("FLUX_BENCH_HTTP") {
+    if let Ok(addr) = std::env::var("HVOX_BENCH_HTTP") {
         let listener = std::net::TcpListener::bind(addr)?;
         for client in listener.incoming() {
             let mut stream = client?;
@@ -60,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         },
         "audio".into(),
-        "flux".into(),
+        "hvox".into(),
     ));
     let shared = Arc::new(Mutex::new(track.clone()));
     let mut peers = Vec::new();

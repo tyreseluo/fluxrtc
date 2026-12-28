@@ -110,8 +110,10 @@ try {
       return result;
     }),
   );
-  if (process.env.FLUXRTCD)
-    await (await import("./live.mjs")).live(page, process.env.FLUXRTCD);
+  if (process.env.HVOXD || process.env.FLUXRTCD)
+    await (
+      await import("./live.mjs")
+    ).live(page, process.env.HVOXD || process.env.FLUXRTCD);
 } finally {
   await browser?.close();
   server.close();

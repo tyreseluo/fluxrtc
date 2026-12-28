@@ -8,30 +8,30 @@ exclude = [
 ]
 resolver = "2"
 members = [
-    "crates/fluxrtc-proto",
-    "crates/fluxrtc-core",
-    "crates/fluxrtc-transport",
-    "crates/fluxrtc-agent",
-    "crates/fluxrtc-client",
-    "crates/fluxrtc-server",
-    "crates/fluxrtc-sim",
-    "crates/fluxrtc-bench",
+    "crates/hvox-proto",
+    "crates/hvox-core",
+    "crates/hvox-transport",
+    "crates/hvox-agent",
+    "crates/hvox-client",
+    "crates/hvox-server",
+    "crates/hvox-sim",
+    "crates/hvox-bench",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/tyreseluo/fluxrtc"
+repository = "https://github.com/tyreseluo/hvox"
 
 [workspace.dependencies]
-fluxrtc-proto = { path = "crates/fluxrtc-proto" }
-fluxrtc-core = { path = "crates/fluxrtc-core" }
-fluxrtc-transport = { path = "crates/fluxrtc-transport" }
-fluxrtc-agent = { path = "crates/fluxrtc-agent" }
-fluxrtc-client = { path = "crates/fluxrtc-client" }
-fluxrtc-server = { path = "crates/fluxrtc-server" }
-fluxrtc-sim = { path = "crates/fluxrtc-sim" }
+hvox-proto = { path = "crates/hvox-proto" }
+hvox-core = { path = "crates/hvox-core" }
+hvox-transport = { path = "crates/hvox-transport" }
+hvox-agent = { path = "crates/hvox-agent" }
+hvox-client = { path = "crates/hvox-client" }
+hvox-server = { path = "crates/hvox-server" }
+hvox-sim = { path = "crates/hvox-sim" }
 
 arc-swap = "1.8"
 axum = { version = "0.8", features = ["ws"] }

@@ -3,7 +3,9 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-const dir = mkdtempSync(join(tmpdir(), "flux-consumer-"));
+import { fileURLToPath } from "node:url";
+process.chdir(fileURLToPath(new URL("..", import.meta.url)));
+const dir = mkdtempSync(join(tmpdir(), "hvox-consumer-"));
 const run = (bin, args) =>
   execFileSync(bin, args, { cwd: dir, stdio: "inherit" });
 try {
@@ -29,9 +31,9 @@ try {
   ]);
   const entries = ["", "/transport", "/admin", "/worklet"];
   const names = [
-    "FluxClient",
+    "HvoxClient",
     "BrowserRtcTransport",
-    "FluxAdminClient",
+    "HvoxAdminClient",
     "createWorkletURL",
   ];
   for (const ext of ["mts", "cts"]) {
@@ -40,7 +42,7 @@ try {
         (e, i) =>
           "import { " +
           names[i] +
-          ' } from "@fluxrtc/client' +
+          ' } from "@hvox/client' +
           e +
           '";if(typeof ' +
           names[i] +

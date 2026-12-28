@@ -1,16 +1,18 @@
-# FluxRTC
+# HVox
+
+[AI Audio Agent & Acoustic Fusion Blueprint](docs/hvox-ai-audio-agent-vision.md) · [Web SDK](packages/client/README.md)
 
 > **Ultra-low-latency pure-Rust WebRTC SFU, anti-fragile weak-network media engine, and in-process zero-copy full-duplex AI Voice Agent runtime.**
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust: 1.98+](https://img.shields.io/badge/rust-1.98%2B-orange.svg)](Cargo.toml)
-[![Unsafe: Forbidden](https://img.shields.io/badge/unsafe-forbid-success.svg)](crates/fluxrtc-core/src/lib.rs)
+[![Unsafe: Forbidden](https://img.shields.io/badge/unsafe-forbid-success.svg)](crates/hvox-core/src/lib.rs)
 
-**FluxRTC** is an open-source, pure-Rust replacement for Go-based **LiveKit (`livekit-server` + `livekit-agents`)** and legacy WebRTC SFU stacks — built from first principles for **sub-millisecond packet forwarding**, **zero steady-state router heap allocations**, **extreme weak-network survival (30%–40% burst loss & Wi-Fi ↔ 5G roaming)**, and **native human + companion AI Voice Agent collaboration**.
+**HVox** is an open-source, pure-Rust replacement for Go-based **LiveKit (`livekit-server` + `livekit-agents`)** and legacy WebRTC SFU stacks — built from first principles for **sub-millisecond packet forwarding**, **zero steady-state router heap allocations**, **extreme weak-network survival (30%–40% burst loss & Wi-Fi ↔ 5G roaming)**, and **native human + companion AI Voice Agent collaboration**.
 
 ---
 
-## Why FluxRTC? (Key Differentiators Beyond LiveKit)
+## Why HVox? (Key Differentiators Beyond LiveKit)
 
 1. **Zero-Allocation Generational Data Plane (`0 calls / 0 B` across 169M routed outputs)**
    - Dense `u32` `Slot + Generation` slabs (`RoomKey`, `PeerKey`, `TrackKey`, `DownlinkKey`), contiguous L1-cache `ForwardEdge` slices (`59.56 Million outputs/s` on 1 core), `O(1)` pre-negotiated `stream_tx(&ssrc)` lookups, and tiered `256 B / 2048 B / Jumbo` `PacketArena` leases with **128-byte Apple Silicon cache-line isolation** (`#[repr(align(128))]`).
@@ -39,19 +41,19 @@ flowchart LR
         H2["Human Peers\nAdaptive RED + P95 Jitter Buffer"]
     end
 
-    subgraph Transport["fluxrtc-transport (Room-Sharded Multi-Core Data Plane)"]
+    subgraph Transport["hvox-transport (Room-Sharded Multi-Core Data Plane)"]
         MUX["Per-IP UDP Mux + Passive ICE-TCP\n+ Embedded STUN/TURN + 256-Tuple DTLS Stash"]
         ARENA["Tiered PacketArena (256B/2KB/Jumbo)\n+ 128B-Aligned SPSC Rings"]
         PEER["str0m 0.26 Peer (HW AES-CE / Pure-Rust)\nO(1) stream_tx(&ssrc) + Explicit RFC 2198 RED + TWCC"]
     end
 
-    subgraph Core["fluxrtc-core (Zero-Alloc Sans-I/O Kernel)"]
+    subgraph Core["hvox-core (Zero-Alloc Sans-I/O Kernel)"]
         SLAB["Generational DenseSlab\n+ Contiguous L1 ForwardEdge Slices"]
         SCOPE["Capability Scope Gate\nPublic | Whisper | EarPiece"]
         GOP["Transactional Edge GOP Ring Cache\n+ Coalesced PLI + Frame-Latched BWE"]
     end
 
-    subgraph Agent["fluxrtc-agent (In-Process Full-Duplex Voice Runtime)"]
+    subgraph Agent["hvox-agent (In-Process Full-Duplex Voice Runtime)"]
         BUS["Wait-Free Packed Atomic SPSC\n+ Scoped 300ms 16kHz PreRollRing"]
         VAD["Media-PTS VAD + TurnDetector\n+ O(1) TurnToken Barge-In (125 ns)"]
         GATE["20ms Absolute PacedAudioInjector\n+ SHA-256 ActionGate Ledger"]
@@ -69,14 +71,14 @@ flowchart LR
 
 | Crate | Responsibility | `unsafe` |
 |---|---|---|
-| [`fluxrtc-proto`](crates/fluxrtc-proto) | Sans-I/O protocol types, `Tick(u64)`, generational keys, HMAC-SHA256 `WhisperGrant` & domain-separated `ResumeTicket`, zero-alloc port traits | `#![forbid(unsafe_code)]` |
-| [`fluxrtc-core`](crates/fluxrtc-core) | Zero-allocation steady-state packet router, `DenseSlab`, `EdgeReader` (`ArcSwap`), `Public/Whisper/EarPiece` enforcement, `GopCache`, BWE hysteresis | `#![forbid(unsafe_code)]` |
-| [`fluxrtc-transport`](crates/fluxrtc-transport) | Room-sharded WebRTC transport, per-IP UDP + DNAT fallback, passive ICE-TCP, STUN/TURN, provisional DTLS stash, `PacketArena`, RFC 2198 RED | `#![forbid(unsafe_code)]` |
-| [`fluxrtc-agent`](crates/fluxrtc-agent) | Wait-free atomic `AudioBus`, scoped `300 ms` `PreRollRing`, VAD + media-PTS `TurnDetector`, `125 ns` standby-swap Barge-In, `20 ms` pacer, `ActionGate` | `#![forbid(unsafe_code)]` |
-| [`fluxrtc-client`](crates/fluxrtc-client) | Client two-phase `WhisperUplinkController` (`150 ms` tail gate + lazy 960 KiB buffer), 32-slot zero-alloc `JitterBuffer`, adaptive RED, H.264 reassembler | `#![forbid(unsafe_code)]` |
-| [`fluxrtc-server`](crates/fluxrtc-server) | Embeddable `FluxServer` + standalone `fluxrtcd` (`6.63 MiB` idle RSS), live `Mux + Router + AgentSession` backend, mixed public/private SDP reservation | `#![forbid(unsafe_code)]` |
-| [`fluxrtc-sim`](crates/fluxrtc-sim) | Seeded Gilbert–Elliott Markov burst-loss simulator, `512 × 300` randomized `Router` zero-leak property verifier, and `ddmin` failing-trace shrinker | `#![forbid(unsafe_code)]` |
-| [`fluxrtc-bench`](crates/fluxrtc-bench) | `CountingAlloc` zero-allocation verifier and reproducible head-to-head benchmark runner vs **LiveKit 1.14.1**, **`webrtc-rs`**, and naive baselines | `GlobalAlloc` probe only |
+| [`hvox-proto`](crates/hvox-proto) | Sans-I/O protocol types, `Tick(u64)`, generational keys, HMAC-SHA256 `WhisperGrant` & domain-separated `ResumeTicket`, zero-alloc port traits | `#![forbid(unsafe_code)]` |
+| [`hvox-core`](crates/hvox-core) | Zero-allocation steady-state packet router, `DenseSlab`, `EdgeReader` (`ArcSwap`), `Public/Whisper/EarPiece` enforcement, `GopCache`, BWE hysteresis | `#![forbid(unsafe_code)]` |
+| [`hvox-transport`](crates/hvox-transport) | Room-sharded WebRTC transport, per-IP UDP + DNAT fallback, passive ICE-TCP, STUN/TURN, provisional DTLS stash, `PacketArena`, RFC 2198 RED | `#![forbid(unsafe_code)]` |
+| [`hvox-agent`](crates/hvox-agent) | Wait-free atomic `AudioBus`, scoped `300 ms` `PreRollRing`, VAD + media-PTS `TurnDetector`, `125 ns` standby-swap Barge-In, `20 ms` pacer, `ActionGate` | `#![forbid(unsafe_code)]` |
+| [`hvox-client`](crates/hvox-client) | Client two-phase `WhisperUplinkController` (`150 ms` tail gate + lazy 960 KiB buffer), 32-slot zero-alloc `JitterBuffer`, adaptive RED, H.264 reassembler | `#![forbid(unsafe_code)]` |
+| [`hvox-server`](crates/hvox-server) | Embeddable `HvoxServer` + standalone `hvoxd` (`6.63 MiB` idle RSS), live `Mux + Router + AgentSession` backend, mixed public/private SDP reservation | `#![forbid(unsafe_code)]` |
+| [`hvox-sim`](crates/hvox-sim) | Seeded Gilbert–Elliott Markov burst-loss simulator, `512 × 300` randomized `Router` zero-leak property verifier, and `ddmin` failing-trace shrinker | `#![forbid(unsafe_code)]` |
+| [`hvox-bench`](crates/hvox-bench) | `CountingAlloc` zero-allocation verifier and reproducible head-to-head benchmark runner vs **LiveKit 1.14.1**, **`webrtc-rs`**, and naive baselines | `GlobalAlloc` probe only |
 
 ---
 
@@ -90,7 +92,7 @@ All local measurements below were executed on an **idle Apple M5 Pro (`macOS 26.
 
 ### Executive Highlight Summary
 
-| Benchmark Dimension | FluxRTC (Measured) | LiveKit `1.14.1` (`arm64`) / Baseline | Key Architectural Win |
+| Benchmark Dimension | HVox (Measured) | LiveKit `1.14.1` (`arm64`) / Baseline | Key Architectural Win |
 |---|---|---|---|
 | **AI Voice Agent Media Handoff (`A0` / `A1` SPSC)** | **`32.7 ns`** (same-thread) / **`125 ns` p50** (cross-core, `0` drops / 5M frames) | `149,326 µs` (`149.3 ms` p50, LiveKit WebRTC + IPC echo) | Zero-copy in-process 128B-padded atomic ring (`0` UDP/SRTP loopback hops) |
 | **Concurrent Active Companion Agents (`A2`, 1,000 agents)** | **`6.63 ms` p50 / `10.98 ms` p99** (`11.26 KiB` / active agent, **`0`** leaks) | `149.3 ms` p50 / `230.7 ms` p99 (1 public SDK+IPC agent; multi-MB worker) | **`> 5,000×` higher memory density** (`11.26 KiB` vs `80–150+ MiB` worker) & **22.5×** lower reply latency at **1,000×** concurrency |
@@ -117,40 +119,40 @@ All local measurements below were executed on an **idle Apple M5 Pro (`macOS 26.
 
 | Engine & Isolation Boundary | Active Agents | Verified Replies | Unauthorized Leaks | Dormant KiB / Agent | Active KiB / Agent | `p50` (µs) | `p99` (µs) |
 |---|---|---|---|---|---|---|---|
-| **FluxRTC `AgentSession` (Embedded Private)** | **1** | 750 | **0** | `0` | `16.0` | **5,756.5** `[5283, 5969]` | **9,611.1** `[9373, 9672]` |
-| **FluxRTC `AgentSession` (Embedded Private)** | **10** | 7,500 | **0** | `0` | `1.60` | **5,646.7** `[5291, 5946]` | **9,806.3** `[9423, 9866]` |
-| **FluxRTC `AgentSession` (Embedded Private)** | **100** | 75,000 | **0** | `2.56` | `2.72` | **5,985.4** `[5848, 6093]` | **9,544.4** `[9371, 9634]` |
-| **FluxRTC `AgentSession` (Embedded Private)** | **1,000** | **750,000** | **0** | **`11.25`** | **`11.26`** | **6,629.0** `[6518, 6732]` | **10,980.8** `[10648, 11221]` |
+| **HVox `AgentSession` (Embedded Private)** | **1** | 750 | **0** | `0` | `16.0` | **5,756.5** `[5283, 5969]` | **9,611.1** `[9373, 9672]` |
+| **HVox `AgentSession` (Embedded Private)** | **10** | 7,500 | **0** | `0` | `1.60` | **5,646.7** `[5291, 5946]` | **9,806.3** `[9423, 9866]` |
+| **HVox `AgentSession` (Embedded Private)** | **100** | 75,000 | **0** | `2.56` | `2.72` | **5,985.4** `[5848, 6093]` | **9,544.4** `[9371, 9634]` |
+| **HVox `AgentSession` (Embedded Private)** | **1,000** | **750,000** | **0** | **`11.25`** | **`11.26`** | **6,629.0** `[6518, 6732]` | **10,980.8** `[10648, 11221]` |
 | `LiveKit 1.14.1` (WebRTC FFI + IPC Public Echo) | 1 | 60 | N/A (public) | external proc | external proc | 149,326 `[134807, 151738]` | 230,709 `[191809, 230709]` |
 
 ---
 
 ### Suite B · Zero-Allocation Proof & Encrypted SRTP Fanout (`1 → N`)
 
-#### `B0` — Production `fluxrtc_core::Router` + `fluxrtc_transport::PacketArena`
+#### `B0` — Production `hvox_core::Router` + `hvox_transport::PacketArena`
 
 | Engine | Fanout `N` | Inputs / Round | Total Verified Outputs (Alloc Probe) | Steady-State Heap Allocs | Mean Throughput (`Mpps`) | 95% CI (`Mpps`) |
 |---|---|---|---|---|---|---|
-| **FluxRTC `Router + PacketArena`** | **1** | 1,000,000 | 1,000,000 | **`0 calls / 0 B`** | **16.31** | `16.16–16.48` |
-| **FluxRTC `Router + PacketArena`** | **8** | 1,000,000 | 8,000,000 | **`0 calls / 0 B`** | **50.26** | `49.50–50.71` |
-| **FluxRTC `Router + PacketArena`** | **32** | 1,000,000 | 32,000,000 | **`0 calls / 0 B`** | **59.02** | `57.81–59.78` |
-| **FluxRTC `Router + PacketArena`** | **128** | 1,000,000 | **128,000,000** | **`0 calls / 0 B`** | **59.56** | `57.98–60.46` |
+| **HVox `Router + PacketArena`** | **1** | 1,000,000 | 1,000,000 | **`0 calls / 0 B`** | **16.31** | `16.16–16.48` |
+| **HVox `Router + PacketArena`** | **8** | 1,000,000 | 8,000,000 | **`0 calls / 0 B`** | **50.26** | `49.50–50.71` |
+| **HVox `Router + PacketArena`** | **32** | 1,000,000 | 32,000,000 | **`0 calls / 0 B`** | **59.02** | `57.81–59.78` |
+| **HVox `Router + PacketArena`** | **128** | 1,000,000 | **128,000,000** | **`0 calls / 0 B`** | **59.56** | `57.98–60.46` |
 | `naive-clone` (`Mutex + HashMap + Vec`) | 32 | 1,000,000 | 32,000,000 | per-packet heap clone | 19.59 | `19.17–19.86` |
 | `naive-clone` (`Mutex + HashMap + Vec`) | 128 | 1,000,000 | 128,000,000 | per-packet heap clone | 18.07 | `17.76–18.29` |
 
 #### `B2` — Full Real Encrypted ICE + DTLS + SRTP Child-Process SFU Latency (Single Monotonic Clock)
 
-*Direct `str0m` peer-to-peer loopback calibration (`0` SFU hops): `p50 = 97.2 µs`, `p99 = 146.8 µs`. All `FluxRTC` and `webrtc-rs` runs below delivered **100.0% (`96,000 / 96,000` at `N=128`)** of encrypted SRTP packets with **0 lost**.*
+*Direct `str0m` peer-to-peer loopback calibration (`0` SFU hops): `p50 = 97.2 µs`, `p99 = 146.8 µs`. All `HVox` and `webrtc-rs` runs below delivered **100.0% (`96,000 / 96,000` at `N=128`)** of encrypted SRTP packets with **0 lost**.*
 
 | Engine | Fanout `N` | Workers | Delivered | Lost | `p50` (µs) | `p99` (µs) | `p99.9` (µs) | Median SFU CPU (`ns/out`) |
 |---|---|---|---|---|---|---|---|---|
-| **FluxRTC `Mux + Router`** | **1** | 1 | 750 | 0 | **91.2** `[87.7, 170.0]` | **196.7** `[173.1, 206.5]` | **287.2** | — |
+| **HVox `Mux + Router`** | **1** | 1 | 750 | 0 | **91.2** `[87.7, 170.0]` | **196.7** `[173.1, 206.5]` | **287.2** | — |
 | `webrtc-rs 0.14.0` | 1 | 1 | 750 | 0 | 91.8 `[87.8, 181.6]` | 205.9 `[175.8, 206.7]` | 901.2 | — |
-| **FluxRTC `Mux + Router`** | **32** | 1 | 24,000 | 0 | **233.7** `[223.3, 277.9]` | **404.4** `[355.2, 451.3]` | **891.7** | 10,416.7 |
+| **HVox `Mux + Router`** | **32** | 1 | 24,000 | 0 | **233.7** `[223.3, 277.9]` | **404.4** `[355.2, 451.3]` | **891.7** | 10,416.7 |
 | `webrtc-rs 0.14.0` | 32 | 1 | 24,000 | 0 | 233.9 `[226.5, 248.2]` | 426.0 `[379.8, 489.5]` | 764.8 | 8,333.3 |
-| **FluxRTC `Mux + Router`** | **128** | 6 | **96,000** | **0** | **558.9** `[521.0, 654.7]` | **1,045.1** `[866.2, 1118.7]` | **1,180.1** | **7,812.5** |
+| **HVox `Mux + Router`** | **128** | 6 | **96,000** | **0** | **558.9** `[521.0, 654.7]` | **1,045.1** `[866.2, 1118.7]` | **1,180.1** | **7,812.5** |
 | `webrtc-rs 0.14.0` | 128 | 6 | 96,000 | 0 | 543.0 `[528.1, 590.4]` | 1,201.5 `[946.9, 1331.5]` | 7,230.4 | 10,937.5 |
-| **FluxRTC `Mux + Router`** | **128** | 18 | **96,000** | **0** | **558.4** `[523.6, 649.0]` | **1,036.5** `[855.7, 1104.8]` | **1,183.7** | **8,333.3** |
+| **HVox `Mux + Router`** | **128** | 18 | **96,000** | **0** | **558.4** `[523.6, 649.0]` | **1,036.5** `[855.7, 1104.8]` | **1,183.7** | **8,333.3** |
 | `webrtc-rs 0.14.0` | 128 | 18 | 96,000 | 0 | 543.2 `[528.4, 587.4]` | 1,189.5 `[959.4, 1242.9]` | 1,573.5 | 10,937.5 |
 
 *Separate SDK-Decoded PCM Boundary (`B2-sdk-pcm` — `LiveKit 1.14.1` native `arm64` server + official `livekit` FFI WebRTC client, capture-to-decoded-PCM tone markers, not directly divided against raw RTP):*
@@ -162,7 +164,7 @@ All local measurements below were executed on an **idle Apple M5 Pro (`macOS 26.
 
 | Server Binary | Spawns | Warm HTTP Ready (`ms`) | In-Process Room Spawn (`µs`) | Create-Room HTTP RPC (`ms`) | Idle Server RSS (`MiB`) | `1 + 32` Peers Group Join (`ms`) | `1 + 32` Peers Active RSS (`MiB`) |
 |---|---|---|---|---|---|---|---|
-| **FluxRTC (`fluxrtcd` / `Mux`)** | 30 | **`2.34 ms`** | **`1.54 µs`** | **`0.158 ms`** | **`6.63 MiB`** | **`56.87 ms`** (`peer p50: 12.2 ms`) | **`14.91 MiB`** (1 worker) |
+| **HVox (`hvoxd` / `Mux`)** | 30 | **`2.34 ms`** | **`1.54 µs`** | **`0.158 ms`** | **`6.63 MiB`** | **`56.87 ms`** (`peer p50: 12.2 ms`) | **`14.91 MiB`** (1 worker) |
 | **`LiveKit 1.14.1` (`arm64`)** | 30 | `19.68 ms` | N/A | `0.959 ms` | `44.89 MiB` | `939.78 ms` (FFI SDK `p50: 896 ms`) | `103.86 MiB` (1 worker) |
 | `webrtc-rs 0.14.0` (minimal ref SFU) | 30 | `2.12 ms` | `3.96 µs` | `0.153 ms` | `2.61 MiB` | `29.96 ms` (`peer p50: 14.2 ms`) | `13.59 MiB` (1 worker) |
 
@@ -194,25 +196,25 @@ All local measurements below were executed on an **idle Apple M5 Pro (`macOS 26.
 
 ## Verified Local Hot-Path Micro-Optimizations (Before → After)
 
-1. **Provisional 256-Tuple DTLS First-Flight Stash (`fluxrtc-transport/src/mux.rs`)**:
+1. **Provisional 256-Tuple DTLS First-Flight Stash (`hvox-transport/src/mux.rs`)**:
    - *Before*: `STUN USE-CANDIDATE` + immediate `DTLS ClientHello` in the same UDP burst dropped `ClientHello` prior to async shard route installation, triggering `dimpl`'s `~1,187 ms` DTLS retransmit timer.
    - *After*: Stashing up to 4 authenticated-pending DTLS records (`20..=25`) per tuple until `Route::Verified` installs reduced `nomination -> DTLS+SRTP connected` from **`1,187 ms` → `0.73–0.82 ms` (`~1,500×` speedup)** with `client_hello_sends = 1` across all 33 peers.
-2. **O(1) Standby Queue Swap & Wait-Free Packed Atomic SPSC (`fluxrtc-agent/src/{bus,pacer}.rs`)**:
+2. **O(1) Standby Queue Swap & Wait-Free Packed Atomic SPSC (`hvox-agent/src/{bus,pacer}.rs`)**:
    - *Before*: Synchronous queue drain on Barge-In took `p50 = 2,708 ns` (`p99 = 9,500 ns`).
    - *After*: Generation-tagged O(1) spare queue rotation + unboxed inline `PcmFrame10ms` reduced Barge-In cut + playback invalidation to **`p50 = 125 ns` (`21.6×` speedup)**.
-3. **Single-Lookup Fanout Loop & Zero-Zeroing `GopCache` Slots (`fluxrtc-core/src/{router,gop_cache}.rs`)**:
+3. **Single-Lookup Fanout Loop & Zero-Zeroing `GopCache` Slots (`hvox-core/src/{router,gop_cache}.rs`)**:
    - Fused 3 per-subscriber `DenseSlab` lookups into 1, hoisted publisher & public-plane scope invariants out of the `1 → N` loop, and replaced `1,500 B` buffer zeroing with slice-prefix overwrites — achieving **`59.56 Mpps`** and **`0` heap allocations**.
-4. **32-Slot Unwrapped Ring `JitterBuffer` & Lazy `960 KiB` Whisper Buffer (`fluxrtc-client/src/{jitter,red_uplink,whisper}.rs`)**:
+4. **32-Slot Unwrapped Ring `JitterBuffer` & Lazy `960 KiB` Whisper Buffer (`hvox-client/src/{jitter,red_uplink,whisper}.rs`)**:
    - Replaced `HashMap<u32, Slot>` + per-20ms `Vec<u8>` allocations with a 32-slot unwrapped circular buffer reusing capacities, 2-slot RED history buffers, and lazy local PCM allocation (saving `960 KiB` per idle mic).
 
 ---
 
 ## Quick Start
 
-### 1. Run the Standalone `fluxrtcd` Server
+### 1. Run the Standalone `hvoxd` Server
 
 ```bash
-cargo +1.98.0 run --release -p fluxrtc-server --bin fluxrtcd -- \
+cargo +1.98.0 run --release -p hvox-server --bin hvoxd -- \
   --listen 0.0.0.0:8090 \
   --udp-port 7882 \
   --tcp-port 7881 \
@@ -225,14 +227,14 @@ cargo +1.98.0 run --release -p fluxrtc-server --bin fluxrtcd -- \
 
 ```bash
 CARGO_INCREMENTAL=0 cargo +1.98.0 test --workspace --locked
-CARGO_INCREMENTAL=0 cargo +1.98.0 test --manifest-path crates/fluxrtc-core/alloc-check/Cargo.toml
+CARGO_INCREMENTAL=0 cargo +1.98.0 test --manifest-path crates/hvox-core/alloc-check/Cargo.toml
 ```
 
 ### 3. Reproduce the Head-to-Head Benchmarks
 
 ```bash
-# Quick smoke verification across Suites A, B, C, D (FluxRTC + webrtc-rs + LiveKit 1.14.1)
-./scripts/bench.sh --smoke --out /tmp/fluxrtc-smoke
+# Quick smoke verification across Suites A, B, C, D (HVox + webrtc-rs + LiveKit 1.14.1)
+./scripts/bench.sh --smoke --out /tmp/hvox-smoke
 
 # Full multi-round measurement & Markdown regeneration
 ./scripts/bench.sh --out results/m5-run --workers 1,6,18 --fanout 1,8,32,128 --repeat 5 --seconds 3 --seed 42

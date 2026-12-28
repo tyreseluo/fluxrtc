@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Peer, flush } from "./fake.mjs";
-import { FluxClient, verifyActionProposalDigest } from "../dist/index.js";
-import { FluxAdminClient } from "../dist/admin.js";
+import { Peer, Track, flush } from "./fake.mjs";
+import { HvoxClient, verifyActionProposalDigest } from "../dist/index.js";
+import { HvoxAdminClient } from "../dist/admin.js";
 import { createHash } from "node:crypto";
 const payload_json = '{"msg": "确认📡"}';
 const proposal = {
@@ -33,7 +33,7 @@ async function fixture(t) {
     posts.push(JSON.parse(init.body));
     return Response.json(join);
   });
-  const room = await new FluxClient("https://host", false).joinRoom(
+  const room = await new HvoxClient("https://host", false).joinRoom(
     "red",
     { display_name: "Alice", passcode: "pin" },
     {
@@ -132,7 +132,7 @@ test("proposal finalized during digest cannot be approved", async (t) => {
   await assert.rejects(p);
 });
 test("admin endpoints require explicit bearer, no participant export", async (t) => {
-  assert.equal((await import("../dist/index.js")).FluxAdminClient, undefined);
+  assert.equal((await import("../dist/index.js")).HvoxAdminClient, undefined);
   const urls = [];
   t.mock.method(globalThis, "fetch", async (url, opts) => {
     urls.push(url);
@@ -140,7 +140,7 @@ test("admin endpoints require explicit bearer, no participant export", async (t)
     assert.equal(opts.redirect, "error");
     return new Response(null, { status: 204 });
   });
-  const admin = new FluxAdminClient("https://host", "123");
+  const admin = new HvoxAdminClient("https://host", "123");
   await admin.registerTrustedCompanions("red", {
     peer_id: "alice",
     agent_ids: ["bot"],
@@ -165,7 +165,7 @@ test("only 404/network failure may fail over, never wrong passcode", async (t) =
     }
     return Response.json({ room_id: "red" });
   });
-  const client = new FluxClient("https://root");
+  const client = new HvoxClient("https://root");
   assert.equal((await client.inspectRoom("red")).room_id, "red");
   stage = 0;
   await client.inspectRoom("red");
@@ -178,14 +178,14 @@ test("rejects insecure signaling before authentication", async (t) => {
     Response.json({ ...join, ws_url: "ws://host/ws" }),
   );
   await assert.rejects(
-    new FluxClient("https://host", false).joinRoom("red", {
+    new HvoxClient("https://host", false).joinRoom("red", {
       display_name: "x",
     }),
     /Insecure/,
   );
 });
 
-test("Flux filters mDNS hosts while preserving literal ICE candidates", async (t) => {
+test("Hvox filters mDNS hosts while preserving literal ICE candidates", async (t) => {
   const { room, ws } = await fixture(t);
   for (const ip of ["abc.local", "192.0.2.1"])
     room.transport.pc.onicecandidate({
@@ -193,4 +193,34 @@ test("Flux filters mDNS hosts while preserving literal ICE candidates", async (t
     });
   assert.ok(ws.sent.some((m) => m.candidate?.includes("192.0.2.1")));
   assert.ok(!ws.sent.some((m) => m.candidate?.includes("abc.local")));
+});
+test("publishes the two presentation MIDs independently of microphone mute", async (t) => {
+  const { room, ws } = await fixture(t);
+  const pc = room.transport.pc;
+  ws.receive({ type: "sdp_answer", sdp: pc.sdp() });
+  await flush();
+  const video = new Track("video"),
+    sound = new Track();
+  await room.setScreenShare(new MediaStream([video, sound]));
+  const latest = () => ws.sent.findLast((m) => m.type === "update_media_state");
+  assert.deepEqual(latest().presentation_mids, [
+    room.transport.screenMid,
+    room.transport.screenAudioMid,
+  ]);
+  assert.equal(new Set(latest().presentation_mids).size, 2);
+  assert.equal(latest().audio_muted, true);
+  sound.dispatchEvent(new Event("ended"));
+  await flush();
+  assert.deepEqual(latest().presentation_mids, [room.transport.screenMid]);
+  assert.ok(latest().screen_sharing);
+  await room.setScreenShare(false);
+  assert.deepEqual(latest().presentation_mids, []);
+  assert.equal(latest().screen_sharing, false);
+});
+test("Hvox SDK exports retain v1 class aliases", async () => {
+  const sdk = await import("../dist/index.js");
+  assert.equal(sdk.HvoxRoom, sdk.FluxRoom);
+  assert.equal(sdk.HvoxClient, sdk.FluxClient);
+  const admin = await import("../dist/admin.js");
+  assert.equal(admin.HvoxAdminClient, admin.FluxAdminClient);
 });
