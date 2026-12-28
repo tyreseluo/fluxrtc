@@ -8,17 +8,17 @@
 [![Rust: 1.98+](https://img.shields.io/badge/rust-1.98%2B-orange.svg)](Cargo.toml)
 [![Unsafe: Forbidden](https://img.shields.io/badge/unsafe-forbid-success.svg)](crates/hvox-core/src/lib.rs)
 
-**HVox** 是一个开源的纯 Rust 实时音视频与语音智能基础设施，旨在从第一性原理全面替代基于 Go 的 **LiveKit（`livekit-server` + `livekit-agents`）** 及传统 WebRTC SFU 技术栈——专为**亚毫秒级数据包转发**、**稳态路由器零堆内存分配**、**极端弱网生存（30%–40% 突发丢包与 Wi-Fi ↔ 5G 无缝漫游）**以及**原生「人类 + 随行 AI 语音 Agent」同场协同**而设计。
+**HVox** 是一个从第一性原理构建的开源纯 Rust 实时音视频与语音智能引擎，专注于**亚毫秒级数据包转发**、**稳态路由器零堆内存分配**、**弱网抗损与移动漫游（30%–40% 突发丢包与 Wi-Fi ↔ 5G 无缝切换）**以及**原生「人类 + 随行 AI 语音 Agent」同场协同**。
 
 ---
 
-## 为什么选择 HVox？（超越 LiveKit 的核心代际优势）
+## 核心架构特性
 
 1. **稳态零堆分配分代数据面（1.69 亿次转发输出 `0 calls / 0 B` 堆分配）**
    - 紧凑 `u32` `Slot + Generation` 分代句柄表（`RoomKey`、`PeerKey`、`TrackKey`、`DownlinkKey`）、连续 L1 缓存友好的 `ForwardEdge` 切片（单核实测 **`59.56 Mpps`** 转发吞吐）、`O(1)` 预协商 `stream_tx(&ssrc)` 查找，以及具备 **128 字节 Apple Silicon 缓存行隔离**（`#[repr(align(128))]`）的分级 `256 B / 2048 B / Jumbo` `PacketArena` 内存池租约。
    - 完整逐链路 **RFC 3711 DTLS-SRTP** 完整性校验、防重放保护、RTX 重传与 TWCC 拥塞核算（默认启用 `aws-lc-rs` ARMv8 AES-CE / x86 AES-NI 硬件加速，并提供 `pure-rust` `rind-str0m` 模式适配 OpenHarmony 及零 C 依赖目标平台）。
 2. **进程内零拷贝全双工 AI 语音 Agent 总线（跨核 SPSC `125 ns`，每活跃 Agent 仅 `11.26 KiB`）**
-   - 彻底消除 LiveKit Agents 笨重的本地回环 WebRTC PeerConnection + 内核 UDP 跳转 + Python/Node 跨进程 IPC（实测中位回声延迟 `~149 ms`，单 Worker 内存开销 `80–150+ MiB`）。
+   - 通过进程内 128 字节缓存行对齐的无等待原子 SPSC 环形总线将语音 Agent 直接接入 SFU 路由内核，无需本地回环 WebRTC PeerConnection、内核 UDP 跳转或跨进程 IPC 序列化。
    - 原生按作用域隔离的 `300 ms`（`30 × 10 ms @ 16 kHz`）语音前滚环形缓冲、自适应 VAD + 媒体 PTS `TurnDetector` 话轮检测、**O(1) 备用队列原子交换打断（Barge-In `125 ns` 瞬时截断清零）**，以及绝对时钟驱动的 `20 ms` `PacedAudioInjector`。
 3. **原生「人类 + 随行个人 Agent」多平面协同范式**
    - 一等公民实体模型 `Human | RoomAgent | CompanionAgent | ObserverTap`：随行个人 Agent 作为轻量级在线元数据直接挂载在所属人类名下（**0 虚假视频宫格、0 额外 WebRTC PeerConnection 开销**）。
@@ -92,9 +92,9 @@ flowchart LR
 > - 相同协议抽象边界直接同表对比；不同抽象边界（如原始加密 `RTP/SRTP` 转发 vs `LiveKit 1.14.1` Python/FFI 解码 PCM SDK 回调，或进程内 `AudioBus` vs 外部 WebRTC+IPC Worker 进程）均明确分表标注边界，绝不混为一谈。
 > - 稳态零堆分配严格使用 **`0 calls / 0 B`** 报告（由带正向分配对照校验的 `CountingAlloc` 全局分配器探针实测证明），不使用“无穷倍加速”等夸张表述。
 
-### 核心指标总览
+### 基准对比总览
 
-| 测试维度 | HVox（实测值） | LiveKit `1.14.1` (`arm64`) / 对照基线 | 关键架构收益 |
+| 测试维度 | HVox（实测值） | 对照基线（`LiveKit 1.14.1` / `webrtc-rs`） | 架构机制与对比说明 |
 |---|---|---|---|
 | **AI 语音 Agent 媒体交接延迟（`A0` / `A1` SPSC）** | **`32.7 ns`**（同线程）/ **`125 ns` p50**（跨核，500 万帧 `0` 丢帧） | `149,326 µs`（`149.3 ms` p50，LiveKit WebRTC + IPC 回声） | 进程内 128B 对齐无锁原子环（`0` 次 UDP/SRTP 回环跳转） |
 | **高并发活跃随行 Agent 密度（`A2`，1,000 个 Agent）** | **`6.63 ms` p50 / `10.98 ms` p99**（每活跃 Agent 仅 **`11.26 KiB`**，**`0`** 泄露） | `149.3 ms` p50 / `230.7 ms` p99（1 个公开 SDK+IPC Agent；数十至上百 MB Worker） | **内存密度提升 `> 5,000×`**（`11.26 KiB` vs `80–150+ MiB`），在 **1,000×** 并发下响应延迟仍低 **22.5×** |

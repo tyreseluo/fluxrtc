@@ -8,17 +8,17 @@
 [![Rust: 1.98+](https://img.shields.io/badge/rust-1.98%2B-orange.svg)](Cargo.toml)
 [![Unsafe: Forbidden](https://img.shields.io/badge/unsafe-forbid-success.svg)](crates/hvox-core/src/lib.rs)
 
-**HVox** is an open-source, pure-Rust replacement for Go-based **LiveKit (`livekit-server` + `livekit-agents`)** and legacy WebRTC SFU stacks — built from first principles for **sub-millisecond packet forwarding**, **zero steady-state router heap allocations**, **extreme weak-network survival (30%–40% burst loss & Wi-Fi ↔ 5G roaming)**, and **native human + companion AI Voice Agent collaboration**.
+**HVox** is an open-source, pure-Rust real-time audio/video SFU and voice intelligence engine — built from first principles for **sub-millisecond packet forwarding**, **zero steady-state router heap allocations**, **weak-network resilience (30%–40% burst loss & Wi-Fi ↔ 5G roaming)**, and **native human + companion AI Voice Agent collaboration**.
 
 ---
 
-## Why HVox? (Key Differentiators Beyond LiveKit)
+## Core Architecture & Capabilities
 
 1. **Zero-Allocation Generational Data Plane (`0 calls / 0 B` across 169M routed outputs)**
    - Dense `u32` `Slot + Generation` slabs (`RoomKey`, `PeerKey`, `TrackKey`, `DownlinkKey`), contiguous L1-cache `ForwardEdge` slices (`59.56 Million outputs/s` on 1 core), `O(1)` pre-negotiated `stream_tx(&ssrc)` lookups, and tiered `256 B / 2048 B / Jumbo` `PacketArena` leases with **128-byte Apple Silicon cache-line isolation** (`#[repr(align(128))]`).
    - Full per-leg **RFC 3711 DTLS-SRTP** integrity, replay protection, RTX retransmission, and TWCC accounting (`aws-lc-rs` ARMv8 AES-CE / x86 AES-NI hardware acceleration by default, plus `pure-rust` `rind-str0m` mode for OpenHarmony / zero-C targets).
 2. **In-Process Zero-Copy Full-Duplex AI Voice Agent Bus (`125 ns` cross-core SPSC, `11.26 KiB` per active agent)**
-   - Eliminates LiveKit Agents' heavyweight loopback WebRTC PeerConnection + kernel UDP hop + Python/Node IPC (`~149 ms` median echo, `80–150+ MiB` per worker).
+   - Connects AI voice agents directly to the SFU router via a 128-byte-aligned wait-free atomic SPSC ring in the same process — zero loopback WebRTC PeerConnections, zero kernel UDP hops, and zero cross-process IPC serialization.
    - Native per-scope `300 ms` (`30 × 10 ms @ 16 kHz`) pre-roll ring, adaptive VAD + media-PTS `TurnDetector`, **O(1) standby-queue swap Barge-In (`125 ns` cut & purge)**, and absolute-clock `20 ms` `PacedAudioInjector`.
 3. **Universal Human + Companion Agent Collaboration Pattern**
    - First-class `Human | RoomAgent | CompanionAgent | ObserverTap` entity model: companion agents attach to their human owner as lightweight presence metadata (**0 fake video tiles, 0 extra WebRTC PeerConnections**).
@@ -90,9 +90,9 @@ All local measurements below were executed on an **idle Apple M5 Pro (`macOS 26.
 > - Same-boundary protocols are compared directly; distinct abstraction boundaries (e.g., raw encrypted `RTP/SRTP` forwarding vs `LiveKit 1.14.1` Python/FFI decoded-PCM SDK callbacks, or in-process `AudioBus` vs external WebRTC+IPC worker processes) are explicitly labeled in separate tables rather than conflated.
 > - Zero steady-state heap allocations are reported strictly as **`0 calls / 0 B`** (verified via dedicated `CountingAlloc` global allocator instrumentation with positive allocation controls), never as "infinite speedup".
 
-### Executive Highlight Summary
+### Benchmark Comparison Summary
 
-| Benchmark Dimension | HVox (Measured) | LiveKit `1.14.1` (`arm64`) / Baseline | Key Architectural Win |
+| Benchmark Dimension | HVox (Measured) | Reference Baseline (`LiveKit 1.14.1` / `webrtc-rs`) | Architectural Notes & Measured Delta |
 |---|---|---|---|
 | **AI Voice Agent Media Handoff (`A0` / `A1` SPSC)** | **`32.7 ns`** (same-thread) / **`125 ns` p50** (cross-core, `0` drops / 5M frames) | `149,326 µs` (`149.3 ms` p50, LiveKit WebRTC + IPC echo) | Zero-copy in-process 128B-padded atomic ring (`0` UDP/SRTP loopback hops) |
 | **Concurrent Active Companion Agents (`A2`, 1,000 agents)** | **`6.63 ms` p50 / `10.98 ms` p99** (`11.26 KiB` / active agent, **`0`** leaks) | `149.3 ms` p50 / `230.7 ms` p99 (1 public SDK+IPC agent; multi-MB worker) | **`> 5,000×` higher memory density** (`11.26 KiB` vs `80–150+ MiB` worker) & **22.5×** lower reply latency at **1,000×** concurrency |
