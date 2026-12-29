@@ -307,6 +307,10 @@ impl<B: MediaBackend> HvoxRoomHandle<B> {
     }
 }
 
+/// Legacy names retained for embedders.
+pub type FluxServer<B = InMemorySignalingMediaBackend> = HvoxServer<B>;
+pub type FluxRoomHandle<B = InMemorySignalingMediaBackend> = HvoxRoomHandle<B>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,7 +341,3 @@ mod tests {
         assert!(restarted.join(join).is_err());
     }
 }
-
-/// Legacy names retained for embedders.
-pub type FluxServer<B = InMemorySignalingMediaBackend> = HvoxServer<B>;
-pub type FluxRoomHandle<B = InMemorySignalingMediaBackend> = HvoxRoomHandle<B>;
